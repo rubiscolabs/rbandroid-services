@@ -1,0 +1,35 @@
+ro.build.fingerprint u:object_r:fingerprint_prop:s0 string
+ro.build.id u:object_r:build_prop:s0 string
+ro.build u:object_r:default_prop:s0 string
+ro.build. u:object_r:build_prop:s0 string
+ro.boot.serialno u:object_r:serialno_prop:s0 string
+ro.boot.serialnoX u:object_r:bootloader_prop:s0 string
+ro.boot.x u:object_r:bootloader_prop:s0 string
+ro.boot u:object_r:default_prop:s0 string
+persist.sys.timezone u:object_r:exported_system_prop:s0 string
+persist.sys.timezone2 u:object_r:system_prop:s0 string
+persist.sys.x u:object_r:system_prop:s0 string
+persist.sys.dalvik.vm.lib.2 u:object_r:dalvik_prop:s0 string
+persist.sys.dalvik.vm.lib.3 u:object_r:system_prop:s0 string
+sys.boot_completed u:object_r:system_boot_reason_prop:s0 bool
+sys.boot_completedx u:object_r:default_prop:s0 string
+debug.a.b.c u:object_r:debug_prop:s0 string
+ctl.start u:object_r:default_prop:s0 string
+ctl.start$x u:object_r:ctl_start_prop:s0 string
+ro.vendor.a u:object_r:vendor_prop:s0 string
+vendor.audio.x u:object_r:vendor_audio:s0 int
+persist.log.tag u:object_r:log_tag_prop:s0 string
+persist.log.tagx u:object_r:log_tag_prop:s0 string
+persist.log.tag.a u:object_r:log_tag_prop2:s0 enum a b c
+persist.log.tag.a.b u:object_r:log_tag_prop2:s0 enum a b c
+ro.zygote u:object_r:zygote_prop:s0 string
+ro.zygote.x u:object_r:zygote_prop:s0 string
+ro.zygotefoo u:object_r:zygote_prop:s0 string
+net.x u:object_r:net_prop:s0 uint
+init.svc.foo u:object_r:init_service_status_prop:s0 string
+ro.config.low_ram u:object_r:config_prop:s0 bool
+ro.config.low_ramx u:object_r:config_prop:s0 string
+ro.config.other u:object_r:config_prop:s0 string
+unknown.prop u:object_r:default_prop:s0 string
+a u:object_r:default_prop:s0 string
+ro.product.x.y u:object_r:build_prop:s0 string

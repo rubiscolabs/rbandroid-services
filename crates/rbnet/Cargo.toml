@@ -1,0 +1,10 @@
+[package]
+name = "rbnet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Networking system services for the rbserver system_server replacement: ConnectivityService, Vpn, policy/stats/wifi stubs, rtnetlink, dnsproxyd/fwmarkd (rbnetd)"
+
+[dependencies]
+libc = { workspace = true }

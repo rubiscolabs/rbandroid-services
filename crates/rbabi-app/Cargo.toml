@@ -1,0 +1,15 @@
+[package]
+name = "rbabi-app"
+description = "Android 16 wire layouts: Configuration, ApplicationInfo and the component infos, CompatibilityInfo, bindApplication, zygote spawn protocol."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rbbinder = { path = "../rbbinder" }
+rbabi-base = { path = "../rbabi-base" }
+libc.workspace = true
+
+[dev-dependencies]
+rbabi-intent = { path = "../rbabi-intent" }

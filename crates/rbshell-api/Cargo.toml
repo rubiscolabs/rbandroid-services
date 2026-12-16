@@ -1,0 +1,18 @@
+[package]
+name = "rbshell-api"
+description = "The six seams between rbserver's services and the Rubisco shell (traits only), so the bridge does not depend on the adapters."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "rbshell_api"
+path = "src/lib.rs"
+
+[dependencies]
+rbabi-intent = { path = "../rbabi-intent" }
+rbime = { path = "../rbime" }
+rbnotify = { path = "../rbnotify" }
+rbpm = { path = "../rbpm" }
+rbwm = { path = "../rbwm" }

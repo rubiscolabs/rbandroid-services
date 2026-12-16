@@ -1,0 +1,23 @@
+# PID 1 of the rbvm test VM (see ../README in docs/VM.md). Deliberately NOT part of
+# the main workspace: built by tools/vm/run.sh on demand with `cargo build --offline`.
+[package]
+name = "rbvm-init"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "rbvm-init"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+
+[workspace]
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+strip = "symbols"
+lto = true
+codegen-units = 1

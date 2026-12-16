@@ -1,0 +1,9 @@
+# init.rc service for the phone (the VM boot starts the daemon from rbinit instead).
+# The allocator needs /dev/binder (or vndbinder: the interface is @VintfStability so either works) and, for the dma-heap
+# backing, access to /dev/dma_heap/system (group graphics / system, SELinux: hal_graphics_allocator_default).
+service vendor.rbgralloc-hal /vendor/bin/hw/rbgralloc-hal --device /dev/binder --backing auto
+    class hal animation
+    user system
+    group graphics system
+    capabilities SYS_NICE
+    onrestart restart surfaceflinger

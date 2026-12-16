@@ -1,0 +1,10 @@
+[package]
+name = "rbmisc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Functional cores of the small Android system services (user, power, alarm, jobscheduler, clipboard, uimode, role, ...)"
+
+# std only on purpose: these are pure state machines (see docs/core/rbmisc.md).
+[dependencies]

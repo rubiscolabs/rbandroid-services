@@ -1,0 +1,23 @@
+[package]
+name = "rbsvc-window"
+description = "The binder face of the window manager: IWindowManager, IWindowSession and IDisplayManager over rbwm."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rbshell-api = { path = "../rbshell-api" }
+rbbinder = { path = "../rbbinder" }
+rbaidl = { path = "../rbaidl" }
+rbifaces = { path = "../rbifaces" }
+rbabi-base = { path = "../rbabi-base" }
+rbabi-app = { path = "../rbabi-app" }
+rbabi-intent = { path = "../rbabi-intent" }
+rbabi-window = { path = "../rbabi-window" }
+rbabi-notif = { path = "../rbabi-notif" }
+rbwm = { path = "../rbwm" }
+libc.workspace = true
+
+[dev-dependencies]
+rbsm = { path = "../rbsm" }

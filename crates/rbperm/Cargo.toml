@@ -1,0 +1,9 @@
+[package]
+name = "rbperm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Functional core: no binder, no threads, no clock, no filesystem (except through traits). std only.
+[dependencies]

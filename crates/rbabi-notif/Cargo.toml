@@ -1,0 +1,15 @@
+[package]
+name = "rbabi-notif"
+description = "Android 16 wire layouts of the notification parcelables: Notification, RemoteViews, Icon, NotificationChannel, StatusBarNotification, Ranking..."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rbbinder = { path = "../rbbinder" }
+rbabi-base = { path = "../rbabi-base" }
+rbabi-intent = { path = "../rbabi-intent" }
+rbabi-app = { path = "../rbabi-app" }
+rbnotify = { path = "../rbnotify" }
+libc.workspace = true

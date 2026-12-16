@@ -1,0 +1,9 @@
+[package]
+name = "rbwm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Functional core of Android's WindowManagerService / DisplayManagerService for Rubisco (no binder, no threads)"
+
+[dependencies]

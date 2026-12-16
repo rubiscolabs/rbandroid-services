@@ -1,0 +1,25 @@
+[package]
+name = "rbinstalld"
+description = "installd in Rust: app data dirs, dex2oat/profman orchestration, caches, over the android.os.IInstalld binder interface."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rbbinder = { path = "../rbbinder" }
+libc = { workspace = true }
+
+[dev-dependencies]
+rbsm = { path = "../rbsm" }
+
+[[bin]]
+name = "rbinstalld"
+path = "src/bin/rbinstalld.rs"
+
+# Real binder + real fork/exec tests: they need root and a binderfs (the VM rig), and the test
+# binary doubles as the fake dex2oat/profman (hence no libtest harness).
+[[test]]
+name = "vm"
+path = "tests/vm.rs"
+harness = false

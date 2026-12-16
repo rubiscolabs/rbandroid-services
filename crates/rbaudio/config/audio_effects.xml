@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Audio effects configuration for the Rubisco audio HAL: no effects. The HAL's effects factory
+  (android.hardware.audio.effect.IFactory/default) lists none, and nothing here refers to a library or an effect.
+  Install as /vendor/etc/audio_effects.xml and /system/etc/audio_effects.xml (audioserver reads both).
+-->
+<audio_effects_conf version="2.0" xmlns="http://schemas.android.com/audio/audio_effects_conf/v2_0">
+    <libraries/>
+    <effects/>
+</audio_effects_conf>

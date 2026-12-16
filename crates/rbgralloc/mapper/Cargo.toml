@@ -1,0 +1,29 @@
+[package]
+name = "rbgralloc-mapper"
+description = "AIMapper (android.hardware.graphics.mapper stable-C v5) for the Rubisco gralloc: mapper.rubisco.so, a no_std cdylib for bionic."
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "mapper_rubisco"
+crate-type = ["cdylib"]
+
+[dependencies]
+# bionic only: the declarations of libc/libdl functions, nothing else. Pinned to the version of the vendored copy in the
+# installed rust-src (tools/android/gralloc/build-mapper.sh builds x86_64-linux-android with -Zbuild-std offline from it).
+libc = { version = "=0.2.189", default-features = false }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+
+[profile.dev]
+panic = "abort"
+
+# its own workspace: the library is built for Android targets, it must not join the host workspace
+[workspace]

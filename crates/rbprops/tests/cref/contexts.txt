@@ -1,0 +1,23 @@
+# sample in the style of plat_property_contexts
+ro.build.fingerprint     u:object_r:fingerprint_prop:s0 exact string
+ro.build.                u:object_r:build_prop:s0
+ro.product.              u:object_r:build_prop:s0
+ro.boot.                 u:object_r:bootloader_prop:s0
+ro.boot.serialno         u:object_r:serialno_prop:s0 exact string
+persist.sys.             u:object_r:system_prop:s0
+persist.sys.timezone     u:object_r:exported_system_prop:s0 exact string
+persist.sys.dalvik.vm.lib.2 u:object_r:dalvik_prop:s0 exact string
+sys.boot_completed       u:object_r:system_boot_reason_prop:s0 exact bool
+debug.                   u:object_r:debug_prop:s0
+ctl.start$               u:object_r:ctl_start_prop:s0
+ro.vendor.               u:object_r:vendor_prop:s0 prefix string
+vendor.audio.            u:object_r:vendor_audio:s0 prefix int
+persist.log.tag          u:object_r:log_tag_prop:s0 prefix string
+persist.log.tag.         u:object_r:log_tag_prop2:s0 prefix enum a b c
+ro.zygote                u:object_r:zygote_prop:s0 prefix
+net.                     u:object_r:net_prop:s0 prefix uint
+init.svc.                u:object_r:init_service_status_prop:s0 prefix string
+ro.config.low_ram        u:object_r:config_prop:s0 exact bool
+ro.config.               u:object_r:config_prop:s0 prefix
+bogus line here
+x.y u:object_r:z:s0 weird

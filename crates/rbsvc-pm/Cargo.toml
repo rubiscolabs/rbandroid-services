@@ -1,0 +1,32 @@
+[package]
+name = "rbsvc-pm"
+description = "The binder face of the package manager: the `package` service (IPackageManager), IPackageInstaller and its sessions, over the rbpm core."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rbshell-api = { path = "../rbshell-api" }
+rbbinder = { path = "../rbbinder" }
+rbaidl = { path = "../rbaidl" }
+rbifaces = { path = "../rbifaces" }
+rbabi-base = { path = "../rbabi-base" }
+rbabi-intent = { path = "../rbabi-intent" }
+rbabi-app = { path = "../rbabi-app" }
+rbabi-pm = { path = "../rbabi-pm" }
+rbpm = { path = "../rbpm" }
+rbinstalld = { path = "../rbinstalld" }
+rbapk = { path = "../rbapk" }
+libc.workspace = true
+
+[dev-dependencies]
+rbsm = { path = "../rbsm" }
+
+[[bin]]
+name = "rbpm-install"
+path = "src/bin/rbpm-install.rs"
+
+[[test]]
+name = "vm"
+harness = false

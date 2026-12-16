@@ -1,0 +1,21 @@
+[package]
+name = "rbifaces"
+description = "Binder interfaces of Android 16 (stubs and proxies generated from the AIDL sources by rbaidlc)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rbbinder = { path = "../rbbinder" }
+rbaidl = { path = "../rbaidl" }
+rbabi-base = { path = "../rbabi-base" }
+rbabi-intent = { path = "../rbabi-intent" }
+rbabi-app = { path = "../rbabi-app" }
+rbabi-window = { path = "../rbabi-window" }
+rbabi-am = { path = "../rbabi-am" }
+rbabi-lifecycle = { path = "../rbabi-lifecycle" }
+rbabi-notif = { path = "../rbabi-notif" }
+rbabi-perm = { path = "../rbabi-perm" }
+rbabi-pm = { path = "../rbabi-pm" }
+rbabi-net = { path = "../rbabi-net" }

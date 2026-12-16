@@ -1,0 +1,18 @@
+[package]
+name = "rbprops"
+description = "Android system properties in Rust: bionic-compatible property areas, property_info trie, property service socket, build.prop loading."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "rbprops"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rbprops"
+path = "src/main.rs"
+
+[dependencies]
+libc.workspace = true

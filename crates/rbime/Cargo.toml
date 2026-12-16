@@ -1,0 +1,10 @@
+[package]
+name = "rbime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# std only: the functional core of Android's InputMethodManagerService.
+# The binder adapter (written by the integrator) depends on this crate, not the other way round.
+[dependencies]

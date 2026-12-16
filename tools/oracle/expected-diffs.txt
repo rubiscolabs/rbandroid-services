@@ -1,0 +1,16 @@
+# Probe names (regex, searched) whose difference is the ENVIRONMENT of the two devices, not a bug of our stack. `PATTERN reason`.
+# Keep this short and honest: an entry hides a difference from the bug list (the report prints how many probes it hides).
+^build\.(fingerprint|id|display|time|serial|partitions|version\.incremental|version\.security_patch|radio|is_emulator) build identity (the reference IS an emulator)
+^getprop\.(ro\.(build|product|hardware|boot|bootimage|system|kernel|crypto|debuggable|secure|hwui|surface_flinger|sf|opengles|vndk|apex|treble|config|setupwizard|telephony|carrier|com)|sys\.usb|persist\.sys\.usb|gsm\.|init\.svc|wifi\.|net\.|dalvik\.vm\.dex2oat) image/build/kernel properties of the two devices
+^getprop\.persist\.sys\.timezone persist.sys.timezone is a device setting
+^(time\.(tz_|zone_id_system_default|clock_system_default_zone|zone_rules)|locale\.date_format_us)  the reference's default time zone is the host's (America/New_York), ours is GMT
+^proc\.(selinux_context|cgroup_first_line_shape|maps_has_base_apk) no SELinux / different cgroup layout in the rootless rig
+^(os\.read_proc_version_shape|os\.access_proc_kmsg|fs\.mounts_has_apex_art|fs\.(/proc|/sys|/dev|/mnt|/config|/cache|/metadata|/debug_ramdisk|/second_stage_resources|/bugreports|/d|/acct|/init|/linkerconfig|/odm|/storage)) kernel/SELinux/mount layout of the rig
+^pm\.(has_feature\.(?!android\.software\.freeform)|available_features|get_installed_modules|get_shared_libraries|get_system_shared_library) device feature / module configuration of the image (hardware that the rig does not have)
+^pm\.(installed_|packages_holding_internet|query_receivers\.boot_completed_all|all_permission_groups|query_activities(_default)?\.(view_http|view_https|view_market|web_search|send_text|get_content|home)|resolve_activity\.(view_http|view_https|view_market|web_search|home)|pkginfo\.(playstore|gms|systemui|shell)_invisible) the two images ship different apps (Chrome, Play, launcher)
+^pm\.pkginfo\.appinfo_(flags|privateflags) FLAG_HARDWARE_ACCELERATED is off under the software UI policy of the VM
+^(cfg|dm|wm|display|vc|res\.dimen|res\.display_metrics|res\.get_color_system_accent)\. display size/density and emulator hardware config (mcc/mnc from the emulated SIM, nav keys, UI mode)
+^wm\.activity_(root_insets|current_insets) the Rubisco shell gives apps edge-to-edge windows with no system-bar insets (AGENTS.md)
+^(power\.(battery|is_interactive|thermal|is_wake_lock_level)|net\.|bt\.|wifi\.|tel\.|sensor\.|camera\.|nfc\.|usb\.|loc\.|audio\.(output|input)_device|svc\.get_system_service\.(oem_lock|persistent_data_block|consumer_ir|wifip2p|carrier_config)) simulated hardware / device settings of the emulator image
+^sys\.(account_manager_authenticator_types|browser_bookmarks) GMS / browser of the reference image
+^settings\.(global\.(adb_enabled|wifi_on|app_standby_enabled|boot_count_positive|stay_on_while_plugged_in)|secure\.(adb_enabled|assistant_nonnull|default_input_method_nonnull|navigation_mode|ui_night_mode|accessibility_enabled)|system\.(accelerometer_rotation|alarm_alert_nonnull|notification_sound_nonnull|ringtone_nonnull|mode_ringer_streams_affected|screen_off_timeout)) values the emulator image provisions (sounds, ADB, navigation mode)

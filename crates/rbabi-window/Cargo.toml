@@ -1,0 +1,15 @@
+[package]
+name = "rbabi-window"
+description = "Android 16 QPR2 wire layouts: window session (IWindowSession/IWindow), insets, SurfaceControl, InputChannel/InputMessage, DisplayInfo, and the SurfaceFlinger client types (layer_state_t, TransactionState)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rbbinder = { path = "../rbbinder" }
+rbabi-base = { path = "../rbabi-base" }
+libc = { workspace = true }
+
+[dev-dependencies]
+rbinput = { path = "../rbinput" }

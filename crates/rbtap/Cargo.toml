@@ -1,0 +1,25 @@
+[package]
+name = "rbtap"
+description = "Binder man-in-the-middle recorder (tap) and ptrace binder tracer (rbtrace): the correctness oracle for the Rust services."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rbbinder = { path = "../rbbinder" }
+libc.workspace = true
+
+[[bin]]
+name = "rbtap-sm"
+path = "src/bin/rbtap-sm.rs"
+
+[[bin]]
+name = "rbtrace"
+path = "src/bin/rbtrace.rs"
+
+# The end-to-end tracer test re-executes itself as the traced programs, so it has its own main().
+[[test]]
+name = "trace"
+path = "tests/trace.rs"
+harness = false

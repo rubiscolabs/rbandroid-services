@@ -1,0 +1,10 @@
+[package]
+name = "rbnotify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Functional core of Android's NotificationManagerService for Rubisco (std only, no binder)"
+
+# Deliberately no dependencies: the core is plain Rust, the binder adapter lives elsewhere.
+[dependencies]

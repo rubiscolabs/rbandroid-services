@@ -1,0 +1,22 @@
+[package]
+name = "rbsvc-task"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rbshell-api = { path = "../rbshell-api" }
+rbbinder = { path = "../rbbinder" }
+rbaidl = { path = "../rbaidl" }
+rbifaces = { path = "../rbifaces" }
+rbabi-base = { path = "../rbabi-base" }
+rbabi-intent = { path = "../rbabi-intent" }
+rbabi-app = { path = "../rbabi-app" }
+rbabi-lifecycle = { path = "../rbabi-lifecycle" }
+rbabi-window = { path = "../rbabi-window" }
+rbtask = { path = "../rbtask" }
+libc.workspace = true
+
+[dev-dependencies]
+rbsm = { path = "../rbsm" }

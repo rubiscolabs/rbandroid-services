@@ -1,0 +1,24 @@
+[package]
+name = "rbsvc-ime"
+description = "Binder face of the input method manager: the `input_method` service on top of the rbime core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rbshell-api = { path = "../rbshell-api" }
+rbbinder = { path = "../rbbinder" }
+rbaidl = { path = "../rbaidl" }
+rbifaces = { path = "../rbifaces" }
+rbabi-base = { path = "../rbabi-base" }
+rbabi-app = { path = "../rbabi-app" }
+rbabi-intent = { path = "../rbabi-intent" }
+rbabi-window = { path = "../rbabi-window" }
+rbime = { path = "../rbime" }
+rbwm = { path = "../rbwm" }
+flate2 = "1"
+libc.workspace = true
+
+[dev-dependencies]
+rbsm = { path = "../rbsm" }

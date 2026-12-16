@@ -1,0 +1,14 @@
+[package]
+name = "rbsm"
+description = "servicemanager in Rust: the binder context manager (name -> service registry)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rbbinder = { path = "../rbbinder" }
+
+[[bin]]
+name = "rbservicemanager"
+path = "src/bin/rbservicemanager.rs"

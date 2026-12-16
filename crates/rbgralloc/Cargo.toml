@@ -1,0 +1,36 @@
+[package]
+name = "rbgralloc"
+description = "Rubisco gralloc for Android 16: the AIDL IAllocator service (Rust, over rbbinder) and the shared core of the AIMapper stable-C library (mapper/)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc.workspace = true
+rbbinder = { path = "../rbbinder" }
+
+[dev-dependencies]
+rbsm = { path = "../rbsm" }
+# the consumer of our handles: tests/rbsf_contract.rs and the gralloc_sf_smoke example check the contract against its parser
+rbsf = { path = "../rbsf" }
+
+[[bin]]
+name = "rbgralloc-hal"
+path = "src/bin/rbgralloc-hal.rs"
+
+[[example]]
+name = "gralloc_smoke"
+path = "examples/gralloc_smoke.rs"
+
+[[example]]
+name = "rbgralloc-sm"
+path = "examples/rbgralloc-sm.rs"
+
+[[example]]
+name = "gralloc_sf_smoke"
+path = "examples/gralloc_sf_smoke.rs"
+
+[[example]]
+name = "gralloc_vk"
+path = "examples/gralloc_vk.rs"

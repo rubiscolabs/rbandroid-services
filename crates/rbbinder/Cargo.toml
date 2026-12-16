@@ -1,0 +1,10 @@
+[package]
+name = "rbbinder"
+description = "Pure-Rust userspace for the Linux binder driver: Parcel, binder objects, looper threads, binderfs."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc.workspace = true

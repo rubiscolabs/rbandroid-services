@@ -1,0 +1,13 @@
+[package]
+name = "rbabi-pm"
+description = "Android 16 wire layouts of the package-manager parcelables: PackageInfo, ResolveInfo, SigningInfo, PackageInstaller.SessionParams/SessionInfo, ..."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rbbinder = { path = "../rbbinder" }
+rbabi-base = { path = "../rbabi-base" }
+rbabi-intent = { path = "../rbabi-intent" }
+rbabi-app = { path = "../rbabi-app" }

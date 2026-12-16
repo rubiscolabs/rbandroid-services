@@ -1,0 +1,11 @@
+# On the dev machine every test (and `cargo run`) executes inside a private user +
+# mount namespace with a throw-away binderfs, see tools/binderfs-run.sh. No root,
+# no change to the host. Set RB_NO_SANDBOX=1 to run directly.
+[target.x86_64-unknown-linux-gnu]
+# runner = "tools/binderfs-run.sh"
+# Tests run inside a rootless KVM VM (root, no SELinux, binderfs at /dev/binderfs), see docs/VM.md.
+runner = "tools/vm/run.sh"
+
+# nothing in /tmp (RAM, user quota): tests / cargo run use .work/tmp of the project
+[env]
+TMPDIR = { value = ".work/tmp", relative = true }

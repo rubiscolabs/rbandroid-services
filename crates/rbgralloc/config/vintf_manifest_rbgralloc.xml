@@ -1,0 +1,23 @@
+<!--
+  VINTF manifest fragment for the Rubisco graphics buffer HAL pair. libui's Gralloc5.cpp (Android 16) does, in this order:
+    AServiceManager_isDeclared("android.hardware.graphics.allocator.IAllocator/default")   (the AIDL allocator)
+    AServiceManager_waitForService(...) -> getInterfaceVersion() >= 2 -> getIMapperLibrarySuffix() = "rubisco"
+    AServiceManager_openDeclaredPassthroughHal("mapper", "rubisco")  = isDeclared("mapper/rubisco") then
+                                                                       android_load_sphal_library("mapper.rubisco.so")
+  so BOTH declarations are needed: the AIDL instance and the *native* HAL "mapper" with instance "rubisco".
+  `rbsm` answers isDeclared from this kind of fragment (the native entry needs crates/rbsm/src/vintf.rs to read
+  `format="native"`, see docs/core/rbgralloc.md; the examples/launchers of this crate carry their own reader).
+  Install as /vendor/etc/vintf/manifest/android.hardware.graphics.rbgralloc.xml and remove the emulator image's
+  allocator.xml, mapper.ranchu.xml and mapper.minigbm.xml (they declare the ranchu/minigbm allocator and libraries).
+-->
+<manifest version="9.0" type="device">
+    <hal format="aidl">
+        <name>android.hardware.graphics.allocator</name>
+        <version>2</version>
+        <fqname>IAllocator/default</fqname>
+    </hal>
+    <hal format="native">
+        <name>mapper</name>
+        <fqname>@5.0/rubisco</fqname>
+    </hal>
+</manifest>

@@ -1,0 +1,9 @@
+# init.rc fragment for the Rubisco audio HAL (what rbinit/the Android init would use). Needs the servicemanager and,
+# for the PulseAudio backend, the host's pipewire-pulse socket bind-mounted into the sandbox.
+service vendor.audio-hal-rbaudio /vendor/bin/hw/rbaudio-hal --device /dev/binder --backend pulse --pulse-socket /run/pulse/native --volumes-dir /vendor/etc
+    class hal
+    user audioserver
+    group audio media
+    capabilities SYS_NICE
+    rlimit rtprio 10 10
+    onrestart restart audioserver

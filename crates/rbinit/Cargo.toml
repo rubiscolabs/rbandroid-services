@@ -1,0 +1,51 @@
+[package]
+name = "rbinit"
+description = "rbinit: builds the Android runtime environment (mounts, properties, linkerconfig, sockets, logd) and starts zygote and Rubisco's services; test driver for the real-Android boot stages."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "rbinit"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rbinit"
+path = "src/main.rs"
+
+[[bin]]
+name = "rbsmtrace"
+path = "src/bin/rbsmtrace.rs"
+
+[[bin]]
+name = "rblogd"
+path = "src/bin/rblogd.rs"
+
+[[bin]]
+name = "rbnetcheck"
+path = "src/bin/rbnetcheck.rs"
+
+[[bin]]
+name = "rbnative"
+path = "src/bin/rbnative.rs"
+
+[[bin]]
+name = "rbtest"
+path = "src/bin/rbtest.rs"
+
+[dependencies]
+libc.workspace = true
+rbbinder = { path = "../rbbinder" }
+rbsm = { path = "../rbsm" }
+rbserver = { path = "../rbserver" }
+rbprops = { path = "../rbprops" }
+rbabi-app = { path = "../rbabi-app" }
+rbabi-intent = { path = "../rbabi-intent" }
+rbabi-window = { path = "../rbabi-window" }
+rbabi-pm = { path = "../rbabi-pm" }
+rbabi-am = { path = "../rbabi-am" }
+rbabi-lifecycle = { path = "../rbabi-lifecycle" }
+rbifaces = { path = "../rbifaces" }
+rbnet = { path = "../rbnet" }
+

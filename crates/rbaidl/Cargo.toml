@@ -1,0 +1,10 @@
+[package]
+name = "rbaidl"
+description = "AIDL parser and Rust code generator for binder interfaces."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rbbinder = { path = "../rbbinder" }

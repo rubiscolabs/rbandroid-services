@@ -1,0 +1,4 @@
+#!/bin/bash
+# adb against the oracle reference emulator ONLY (private adb server on $ORACLE_ADB_PORT, default 5538; never the default server)
+. "$(dirname "$0")/common.sh"
+exec "$ADB" -s "$ORACLE_SERIAL" "$@"

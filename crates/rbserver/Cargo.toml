@@ -1,0 +1,59 @@
+[package]
+name = "rbserver"
+description = "The system_server replacement: Rubisco-owned Android system services over binder (the composition root)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "rbserver"
+path = "src/lib.rs"
+
+[dependencies]
+libc.workspace = true
+rbbinder = { path = "../rbbinder" }
+rbifaces = { path = "../rbifaces" }
+rbaidl = { path = "../rbaidl" }
+rbprops = { path = "../rbprops" }
+rbabi-app = { path = "../rbabi-app" }
+rbabi-intent = { path = "../rbabi-intent" }
+rbabi-am = { path = "../rbabi-am" }
+rbabi-window = { path = "../rbabi-window" }
+rbabi-pm = { path = "../rbabi-pm" }
+rbabi-lifecycle = { path = "../rbabi-lifecycle" }
+rbwm = { path = "../rbwm" }
+rbtask = { path = "../rbtask" }
+rbproc = { path = "../rbproc" }
+rbbcast = { path = "../rbbcast" }
+rbime = { path = "../rbime" }
+rbperm = { path = "../rbperm" }
+rbpm = { path = "../rbpm" }
+rbnotify = { path = "../rbnotify" }
+rbmisc = { path = "../rbmisc" }
+rbnet = { path = "../rbnet" }
+rbinput = { path = "../rbinput" }
+rbsf = { path = "../rbsf" }
+rbwayland = { path = "../rbwayland" }
+rbinstalld = { path = "../rbinstalld" }
+rbsvc-am = { path = "../rbsvc-am" }
+rbsvc-window = { path = "../rbsvc-window" }
+rbsvc-task = { path = "../rbsvc-task" }
+rbsvc-ime = { path = "../rbsvc-ime" }
+rbsvc-perm = { path = "../rbsvc-perm" }
+rbsvc-pm = { path = "../rbsvc-pm" }
+rbsvc-notify = { path = "../rbsvc-notify" }
+rbsvc-net = { path = "../rbsvc-net" }
+rbabi-net = { path = "../rbabi-net" }
+rbabi-notif = { path = "../rbabi-notif" }
+rbpi = { path = "../rbpi" }
+rbshell = { path = "../rbshell" }
+rbshell-api = { path = "../rbshell-api" }
+
+[dev-dependencies]
+rbsm = { path = "../rbsm" }
+rbtap = { path = "../rbtap" }
+
+[[bin]]
+name = "rbserver"
+path = "src/main.rs"

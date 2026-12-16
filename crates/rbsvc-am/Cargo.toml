@@ -1,0 +1,22 @@
+[package]
+name = "rbsvc-am"
+description = "The `activity` service (android.app.IActivityManager): binder face of rbproc + rbbcast."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rbbinder = { path = "../rbbinder" }
+rbaidl = { path = "../rbaidl" }
+rbifaces = { path = "../rbifaces" }
+rbabi-base = { path = "../rbabi-base" }
+rbabi-intent = { path = "../rbabi-intent" }
+rbabi-app = { path = "../rbabi-app" }
+rbabi-am = { path = "../rbabi-am" }
+rbproc = { path = "../rbproc" }
+rbbcast = { path = "../rbbcast" }
+libc.workspace = true
+
+[dev-dependencies]
+rbsm = { path = "../rbsm" }
