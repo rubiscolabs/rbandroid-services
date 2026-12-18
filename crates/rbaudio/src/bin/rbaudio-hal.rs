@@ -57,7 +57,18 @@ fn main() {
     let backend: Arc<dyn BackendFactory> = match backend.as_str() {
         "null" => Arc::new(NullBackend),
         "pulse" => Arc::new(PulseBackend::new(pulse)),
-        s if s.starts_with("wav:") => Arc::new(WavBackend::new(&s[4..])),
+        s if s.starts_with("wav:") => {
+            // `DIR/mic.wav` (when it exists) is what the microphone hears, looped: the harness' tone for the AudioRecord loopback test
+            let mut w = WavBackend::new(&s[4..]);
+            let mic = std::path::Path::new(&s[4..]).join("mic.wav");
+            // (the VM rig cannot put files into /out before the run: the harness adds it as /rbs/mic.wav)
+            if mic.exists() {
+                w.input_wav = Some(mic);
+            } else if std::path::Path::new("/rbs/mic.wav").exists() {
+                w.input_wav = Some("/rbs/mic.wav".into());
+            }
+            Arc::new(w)
+        }
         _ => usage(),
     };
     let ps = ProcessState::open(&device, threads).unwrap_or_else(|e| {

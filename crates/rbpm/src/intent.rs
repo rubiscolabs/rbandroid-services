@@ -748,9 +748,9 @@ impl Intent {
             selector: None,
         }
     }
-    /// `Intent.isWebIntent`: VIEW + BROWSABLE + http(s) data.
+    /// `Intent.isWebIntent`: VIEW + http(s) data (`hasWebURI`). No BROWSABLE: apps start links with a plain `ACTION_VIEW`.
     pub fn is_web_intent(&self) -> bool {
-        self.action.as_deref() == Some(crate::consts::ACTION_VIEW) && self.categories.contains(crate::consts::CATEGORY_BROWSABLE) && matches!(self.scheme(), Some("http") | Some("https"))
+        self.action.as_deref() == Some(crate::consts::ACTION_VIEW) && matches!(self.scheme(), Some("http") | Some("https"))
     }
 }
 

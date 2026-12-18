@@ -42,7 +42,7 @@ pub use host::{
 };
 pub use manager::{
     DefaultGrant, DefaultGrants, InstalledParams, NoDefaultGrants, Permission, PermissionConfig,
-    PermissionDecision, PermissionManager, PrivappEnforcement,
+    PermissionDecision, PermissionManager, PinnedAppGrant, PrivappEnforcement,
 };
 pub use persist::{MemStore, Store};
 pub use pkg::{DeclaredPermission, KnownPackage, PackageState, PackageUserState};

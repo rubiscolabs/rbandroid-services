@@ -216,6 +216,9 @@ fn full_window_lifecycle_through_the_wire() {
 
     // remove
     c.remove(&win);
+    // its last frame stays until the activity's next window drew (a relaunch), or the transition timeout
+    assert!(!rig.surfaces.calls().iter().any(|c| matches!(c, SurfaceCall::Destroy { layer: l, .. } if *l == layer)));
+    rig.svc.with_wm(|wm| wm.drop_lingering());
     assert!(rig.surfaces.calls().iter().any(|c| matches!(c, SurfaceCall::Destroy { layer: l, .. } if *l == layer)));
     assert!(!rig.input.registered(key));
     assert!(rig.input.calls().contains(&InputCall::Unregistered(key)));
@@ -1131,4 +1134,34 @@ fn relayout_result_carries_real_configurations() {
     p.rewind();
     assert_eq!(rbabi_app::Configuration::read_from_parcel(&mut p).unwrap(), m.merged);
     assert_eq!(p.data_avail(), 0);
+}
+
+/// System UI crashed 324 times in one stage-8 run on `SecurityException: getDisplayTopology requires MANAGE_DISPLAYS`: the method has no permission
+/// check and answers null while there is a single display; the brightness methods are permission gated, not denied for everybody.
+#[test]
+fn display_topology_is_null_for_everybody_and_gated_methods_answer_the_holders() {
+    let rig = Rig::new();
+    let call = |uid: u32, code: u32, write: &dyn Fn(&mut Parcel)| {
+        let mut p = Parcel::new();
+        p.write_interface_token("android.hardware.display.IDisplayManager");
+        write(&mut p);
+        p.set_data_position(0).unwrap();
+        with_calling_identity(uid as i32 + 1, uid, || rig.svc.display_manager_binder().transact(code, &p, 0)).unwrap()
+    };
+    use rbifaces::r#gen::android::hardware::display::i_display_manager::transactions as t;
+    // an ordinary app: no exception, null topology
+    let mut r = call(APP_UID, t::GET_DISPLAY_TOPOLOGY, &|_| {});
+    r.set_data_position(0).unwrap();
+    assert_eq!((r.read_i32().unwrap(), r.read_i32().unwrap()), (0, 0));
+    // CONFIGURE_DISPLAY_BRIGHTNESS is not held by an app...
+    let mut r = call(APP_UID, t::GET_DEFAULT_BRIGHTNESS_CONFIGURATION, &|_| {});
+    r.set_data_position(0).unwrap();
+    assert_eq!(r.read_i32().unwrap(), EX_SECURITY);
+    // ... and the system (which holds everything) gets "no stored curve"
+    let mut r = call(SYS_UID, t::GET_DEFAULT_BRIGHTNESS_CONFIGURATION, &|_| {});
+    r.set_data_position(0).unwrap();
+    assert_eq!((r.read_i32().unwrap(), r.read_i32().unwrap()), (0, 0));
+    let mut r = call(SYS_UID, t::GET_BRIGHTNESS_EVENTS, &|p| p.write_string16(Some("android")));
+    r.set_data_position(0).unwrap();
+    assert_eq!((r.read_i32().unwrap(), r.read_i32().unwrap(), r.read_i32().unwrap()), (0, 1, 0));
 }

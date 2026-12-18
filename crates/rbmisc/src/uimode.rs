@@ -148,6 +148,13 @@ impl UiModeCore {
         self.update_locked(true);
     }
 
+    /// Sends the current ui mode to the configuration again (`ConfigurationChanged` effect), also when it did not change: a host that
+    /// starts following its own setting once the services are up needs the global configuration to be put right even where the
+    /// persisted night mode already is the one it asks for.
+    pub fn resend_configuration(&mut self) {
+        self.update_locked(true);
+    }
+
     /// The effective ui mode configuration value.
     pub fn ui_mode(&self) -> i32 {
         self.ui_mode

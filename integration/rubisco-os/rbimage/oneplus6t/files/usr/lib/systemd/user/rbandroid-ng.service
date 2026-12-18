@@ -1,0 +1,30 @@
+# Android apps, our stack (rbandroid-ng, replaces Waydroid; docs/INTEGRATION.md in rbandroid-services): the whole Android sandbox of the desktop user.
+# Started on demand: the first `rbandroid launch PKG` of a session asks the session bus for com.rubisco.Android, which starts this unit
+# (dbus-1/services/com.rubisco.Android.service); nothing runs at login. Rootless: a user + mount + pid + net namespace of the user (rbnative),
+# Android's /data under the user's own ~/.local/share/rbandroid-ng/data.
+[Unit]
+Description=Android apps (rbandroid-ng)
+# the compositor's Wayland socket is what Android draws on
+ConditionPathExists=/usr/lib/rbandroid-ng/rootfs/system
+
+[Service]
+Type=exec
+Environment=RBNG_BASE=/usr/lib/rbandroid-ng
+Environment=RBNG_DATA=%h/.local/share/rbandroid-ng/data
+Environment=RBNG_APKS=%h/.local/share/rbandroid-ng/apks
+Environment=RBNG_DISPLAY=432x936@160
+ExecStartPre=/usr/bin/mkdir -p %h/.local/share/rbandroid-ng/data %h/.local/share/rbandroid-ng/apks
+ExecStart=/usr/lib/rbandroid-ng/bin/rbandroid-sandbox
+# files of Android's uids are owned by subuids: only the janitor inside the user namespace can remove the run directory
+ExecStopPost=/usr/lib/rbandroid-ng/bin/rbnative --clean --name phone --dir %t/rbandroid-ng/native
+# rbnative makes cgroups below this unit's (cgroup.kill ends the whole Android)
+Delegate=yes
+KillMode=control-group
+TimeoutStopSec=30
+# a crash of Android is not the desktop's: try again on the next launch, not in a loop
+Restart=no
+# Android's low-memory killer works from PSI; this is the backstop for the whole sandbox (5.5 GB phone, shell + compositor need ~1 GB)
+MemoryHigh=3G
+MemoryMax=3800M
+# lets Android's heap survive swap pressure on zram before the OOM killer, but never the compositor
+OOMScoreAdjust=300

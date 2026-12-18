@@ -36,6 +36,10 @@ pub mod ids {
     pub const CUTOUT_BOTTOM: i32 = (3 << 5) + 7;
     /// Tappable element of the navigation bar (index 1 so it differs from the status one).
     pub const TAPPABLE_NAV: i32 = (1 << 5) + 6;
+    /// The back-gesture strips along the display's left and right edges (`NavigationBar`'s `InsetsFrameProvider`s
+    /// of type `systemGestures` with an `insetsSize` on one side; index 1 and 2, index 0 is the bottom one).
+    pub const GESTURE_LEFT: i32 = (1 << 5) + 4;
+    pub const GESTURE_RIGHT: i32 = (2 << 5) + 4;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -491,6 +495,28 @@ impl RoundedCorners {
 // ---------------------------------------------------------------------------------------------
 // InsetsState
 
+/// `android.view.DisplayShape`: the panel's outline, as the natural-orientation SVG path and the rotation it is shown at.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ShapeInfo {
+    /// Path data in natural display pixels (`""` = `DisplayShape.NONE`).
+    pub spec: String,
+    /// Natural (rotation 0) display size.
+    pub width: i32,
+    pub height: i32,
+    pub rotation: i32,
+}
+
+impl ShapeInfo {
+    /// `DisplayShape.fromSpecString(spec or default rectangle, 1, w, h).setRotation(rotation)`.
+    pub fn for_display(spec: Option<&str>, w: i32, h: i32, rotation: i32) -> ShapeInfo {
+        let spec = match spec {
+            Some(s) if !s.is_empty() => s.to_string(),
+            _ => format!("M0,0 L{w},0 L{w},{h} L0,{h} Z"),
+        };
+        ShapeInfo { spec, width: w, height: h, rotation: rotation.rem_euclid(4) }
+    }
+}
+
 /// `android.view.InsetsState`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct InsetsState {
@@ -499,6 +525,8 @@ pub struct InsetsState {
     pub display_cutout: DisplayCutout,
     pub rounded_corners: RoundedCorners,
     pub rounded_corner_frame: Rect,
+    /// `InsetsState.setDisplayShape` (`DisplayPolicy`): `None` = `DisplayShape.NONE`.
+    pub display_shape: Option<ShapeInfo>,
     pub seq: i32,
 }
 
@@ -510,6 +538,7 @@ impl Default for InsetsState {
             display_cutout: DisplayCutout::default(),
             rounded_corners: RoundedCorners::NONE,
             rounded_corner_frame: Rect::EMPTY,
+            display_shape: None,
             seq: crate::seq::INIT_SEQ,
         }
     }

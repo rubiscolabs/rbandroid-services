@@ -51,6 +51,11 @@ pub trait Scheduler: Send + Sync {
 /// What `PackageManager` knows that the cores need, as full wire parcelables (the service keeps the parcelables and
 /// hands the cores the reduced types they model).
 pub trait PackageQuery: Send + Sync {
+    /// `PackageManagerInternal.addIsolatedUid(isolatedUid, ownerUid)`: an isolated process (WebView renderer, app-zygote
+    /// child, ...) is about to be forked; its package queries are answered as its owner's (`mIsolatedOwners`).
+    fn add_isolated_uid(&self, _isolated_uid: i32, _owner_uid: i32) {}
+    /// `PackageManagerInternal.removeIsolatedUid`: the isolated process is gone.
+    fn remove_isolated_uid(&self, _isolated_uid: i32) {}
     /// `PackageManager.resolveService(intent, resolvedType, flags, user)` (`ActiveServices.retrieveServiceLocked`).
     fn resolve_service(&self, intent: &Intent, resolved_type: Option<&str>, user: i32) -> Option<ServiceInfo>;
     /// `resolveContentProvider(authority, flags, user)`.
@@ -153,6 +158,13 @@ pub trait PermissionQuery: Send + Sync {
     fn is_package_ephemeral(&self, _user: i32, _package: &str) -> bool {
         false
     }
+    /// `startDelegateShellPermissionIdentity`: from now on `delegate` is judged as the shell for `permissions` (empty = all).
+    fn start_shell_delegate(&self, _delegator: i32, _delegate: i32, _permissions: &[String]) {}
+    /// An instrumentation of `app_uid` started by `source_uid` is running / has ended (`ActivityTaskManagerService.instrumentationSourceHasPermission`).
+    fn instrumentation_started(&self, _app_uid: i32, _source_uid: i32) {}
+    fn instrumentation_finished(&self, _app_uid: i32) {}
+    /// `stopDelegateShellPermissionIdentity`: ends every delegation `delegator` started.
+    fn stop_shell_delegate(&self, _delegator: i32) {}
     fn is_user_running(&self, user: i32) -> bool {
         user == 0
     }

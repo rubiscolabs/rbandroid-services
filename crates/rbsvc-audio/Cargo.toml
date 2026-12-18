@@ -1,0 +1,9 @@
+[package]
+name = "rbsvc-audio"
+description = "Android AudioService core: stream volumes, ringer mode, audio focus, players and recorders, host volume sync (no binder)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

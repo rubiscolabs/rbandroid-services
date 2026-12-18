@@ -12,3 +12,4 @@ pub mod xml;
 pub mod descriptor;
 pub mod service;
 pub mod client;
+pub mod host;

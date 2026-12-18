@@ -99,6 +99,9 @@ impl Policy {
                     true,
                 ),
                 rule(AID_SHELL, AID_SHELL, &[], false),
+                // SystemUI's WM Shell (DesktopModeLoggerTransitionObserver) writes debug.tracing.desktop_mode_visible_tasks on every start and CRASHES
+                // (RuntimeException in SystemProperties.set) when it is refused: the real policy lets the platform apps set the debug.tracing.* trace markers
+                rule(AID_APP_START, u32::MAX, &["debug.tracing."], true),
                 rule(1, AID_APP_START - 1, &["debug.", "log.", "sys.", "vendor.", "net.", "bluetooth.", "ril."], true),
             ],
         }

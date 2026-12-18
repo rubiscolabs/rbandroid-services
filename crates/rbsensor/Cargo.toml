@@ -1,0 +1,16 @@
+[package]
+name = "rbsensor"
+description = "Android SensorService emulation core (sensor list, events, fusion) over Linux backends (IIO sysfs, iio-sensor-proxy, fake)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc.workspace = true
+rbshell = { path = "../rbshell", optional = true }
+
+[features]
+default = ["dbus"]
+# iio-sensor-proxy over the system bus (uses rbshell's hand-written D-Bus client)
+dbus = ["dep:rbshell"]

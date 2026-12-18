@@ -1801,3 +1801,45 @@ fn attribution_source_registry_and_auto_revoke_exemptions() {
     w.rb.perms.unregister_attribution_source(77);
     assert!(!w.rb.perms.is_registered_attribution_source(77, 10_001));
 }
+
+// ---------------------------------------------------------------- pinned app grants
+
+const GET_ACCOUNTS: &str = "android.permission.GET_ACCOUNTS";
+
+fn pinned_world() -> World {
+    let mut w = world();
+    w.rb.perms.set_pinned_app_grants(vec![PinnedAppGrant {
+        package: "com.google.android.youtube".into(),
+        signer_digests: vec!["sig:google-new".into(), "sig:google-old".into()],
+        permissions: vec![GET_ACCOUNTS.into()],
+    }]);
+    w
+}
+
+#[test]
+fn a_pinned_app_holds_the_permission_without_requesting_it() {
+    let mut w = pinned_world();
+    w.install(app("com.google.android.youtube", APP1, 37, &[INTERNET]).signed("sig:google-new"));
+    assert!(w.granted("com.google.android.youtube", GET_ACCOUNTS));
+    assert!(w.granted_uid(APP1, GET_ACCOUNTS));
+    assert_eq!(w.rb.perms.check_component_permission(Some(GET_ACCOUNTS), 4242, uid(0, APP1)), 0, "what microG's checkCallingPermission asks");
+    assert!(!w.granted("com.google.android.youtube", CONTACTS), "only the pinned permission");
+}
+
+#[test]
+fn a_rotated_signer_is_matched_through_its_lineage() {
+    let mut w = pinned_world();
+    let mut p = app("com.google.android.youtube", APP1, 37, &[]);
+    p.signing = SigningInfo::with_lineage(&[("sig:google-old", 0), ("sig:rotated-later", 0)]);
+    w.install(p);
+    assert!(w.granted_uid(APP1, GET_ACCOUNTS));
+}
+
+#[test]
+fn an_app_that_only_has_the_package_name_or_a_foreign_signer_gets_nothing() {
+    let mut w = pinned_world();
+    w.install(app("com.google.android.youtube", APP1, 37, &[GET_ACCOUNTS]).signed("sig:evil"));
+    assert!(!w.granted_uid(APP1, GET_ACCOUNTS), "a spoofed package name with another signer");
+    w.install(app("com.example.other", APP2, 37, &[]).signed("sig:google-new"));
+    assert!(!w.granted_uid(APP2, GET_ACCOUNTS), "the Google signer under another package name");
+}

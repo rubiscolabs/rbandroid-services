@@ -41,7 +41,7 @@ done
 mkdir -p "$proj/.work"
 prof=${RB_PROFILE:-debug}; cprof=(); [ "$prof" = release ] && cprof=(--release)
 bin=${RB_NATIVE_BIN:-$proj/target/$prof/rbnative}
-if [ -z "${RB_NATIVE_BIN:-}" ]; then
+if [ -z "${RB_NATIVE_BIN:-}" ] && [ "${RB_NO_BUILD:-0}" != 1 ]; then
 	(cd "$proj" && CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4} cargo build -q "${cprof[@]}" -p rbinit --bin rbnative 2>&1 | grep -E '^error' -A8) && exit 125
 fi
 if [ "$selftest" = 1 ]; then
@@ -61,7 +61,8 @@ if [ "$check" = 1 ]; then exec "$bin" --check --rootfs "$proj/android/rootfs" --
 if [ -z "$name" ]; then name=$$; args+=(--name "$name"); fi
 [ $# -gt 0 ] || { echo "run-native: no program" >&2; exit 2; }
 dir=$proj/android/work/native-$name
-exec flock "$proj/.work/native.lock" bash -c '
+lockcmd=(flock "$proj/.work/native.lock"); [ -n "${RB_NATIVE_NOLOCK:-}" ] && lockcmd=()   # RB_NATIVE_NOLOCK=1: the user's own session never waits behind a worker's run
+exec "${lockcmd[@]}" bash -c '
 	bin=$1; dir=$2; name=$3; shift 3
 	# a stale run dir of the same name (killed supervisor) is removed first
 	if [ -d "$dir" ]; then "$bin" --clean --name "$name" --dir "$dir" || exit 125; fi

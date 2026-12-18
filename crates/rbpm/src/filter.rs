@@ -178,8 +178,25 @@ impl PackageManager {
         true
     }
 
+    /// `PackageManagerInternal.addIsolatedUid(isolatedUid, ownerUid)` (`ProcessList.newProcessRecordLocked`): an isolated
+    /// process asks the package manager as its owner app does (a WebView renderer looks up its provider package).
+    pub fn add_isolated_uid(&mut self, isolated_uid: i32, owner_uid: i32) {
+        self.isolated_owners.insert(isolated_uid, owner_uid);
+    }
+
+    /// `PackageManagerInternal.removeIsolatedUid`.
+    pub fn remove_isolated_uid(&mut self, isolated_uid: i32) {
+        self.isolated_owners.remove(&isolated_uid);
+    }
+
+    /// The uid a caller is judged as: the owner app for an isolated process, else itself.
+    fn effective_calling_uid(&self, uid: i32) -> i32 {
+        self.isolated_owners.get(&uid).copied().unwrap_or(uid)
+    }
+
     /// `AppsFilterImpl.shouldFilterApplication(callingUid, callingSetting, targetPkgSetting, userId)`.
     pub(crate) fn should_filter_setting(&self, calling_uid: i32, target: &PackageSetting, user_id: i32) -> bool {
+        let calling_uid = self.effective_calling_uid(calling_uid);
         let calling_app = app_id(calling_uid);
         if calling_app < FIRST_APPLICATION_UID || target.app_id < FIRST_APPLICATION_UID || calling_app == target.app_id {
             return false;
@@ -207,7 +224,7 @@ impl PackageManager {
             return true;
         }
         // same application: never filtered
-        if app_id(caller.uid) == ps.app_id {
+        if app_id(self.effective_calling_uid(caller.uid)) == ps.app_id {
             return false;
         }
         // instant apps are not supported in Rubisco: no instant-app branches.

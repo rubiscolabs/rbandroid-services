@@ -10,7 +10,7 @@
 //! | `clear_app_data` | `clearAppData(uuid, pkg, userId, FLAG_STORAGE_DE\|CE [\|FLAG_CLEAR_CACHE_ONLY], 0)` |
 //! | `dexopt` | one `dexopt(DexoptArgs)` per code path: `DEX2OAT_FROM_SCRATCH`, output `<apk dir>/oat`, flags `BOOTCOMPLETE\|PUBLIC`, filter and reason from the request |
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -73,10 +73,15 @@ impl InstalldApi for BinderInstalld {
     }
 
     fn dexopt(&self, req: &DexoptRequest) -> HostResult {
-        for apk in &req.code_paths {
-            // splits without code (`hasCode=false`) are not dexopted by Android either; installd answers "no dex" with success.
+        for (k, apk) in req.code_paths.iter().enumerate() {
+            // splits without code (`hasCode=false`) are not in `code_paths` (rbpm drops them); installd answers "no dex" with success anyway.
             let dir = Path::new(apk).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-            let args = DexoptArgs {
+            // `DexoptUtils.getClassLoaderContexts` for an app that does not use isolated split loading: the class loader holds the base and every
+            // split with code, and a split's dex is compiled against the base and the code splits BEFORE it (`PCL[base:split1]`); the base needs none
+            // (dex2oat's default is the empty `PCL[]`). Without it the oat of a split fails the runtime's context check
+            // ("ClassLoaderContext classpath size mismatch. expected=0, found=1") and is not used.
+            let class_loader_context = (k > 0).then(|| format!("PCL[{}]", req.code_paths[..k].join(":")));
+            let mut args = DexoptArgs {
                 apk_path: apk.clone(),
                 uid: req.uid,
                 package_name: req.package.clone(),
@@ -86,7 +91,7 @@ impl InstalldApi for BinderInstalld {
                 dex_flags: DEXOPT_BOOTCOMPLETE | DEXOPT_PUBLIC,
                 compiler_filter: req.compiler_filter.clone(),
                 uuid: None,
-                class_loader_context: None,
+                class_loader_context,
                 se_info: Some("default".into()),
                 downgrade: false,
                 target_sdk_version: req.target_sdk,
@@ -94,7 +99,14 @@ impl InstalldApi for BinderInstalld {
                 dex_metadata_path: None,
                 compilation_reason: Some(req.reason.clone()),
             };
-            self.client.dexopt(&args).map_err(|e| herr(INSTALL_FAILED_DEXOPT, &format!("dexopt {apk}"), e))?;
+            if let Err(e) = self.client.dexopt(&args) {
+                // a context installd cannot use must not fail the install: the split is compiled without one (its oat is then simply not matched at runtime)
+                if args.class_loader_context.is_none() {
+                    return Err(herr(INSTALL_FAILED_DEXOPT, &format!("dexopt {apk}"), e));
+                }
+                args.class_loader_context = None;
+                self.client.dexopt(&args).map_err(|e| herr(INSTALL_FAILED_DEXOPT, &format!("dexopt {apk}"), e))?;
+            }
         }
         Ok(())
     }
@@ -125,12 +137,12 @@ pub fn extract_native_libs(req: &ExtractLibsRequest) -> HostResult {
         for lib in libs.libs_for(&req.abi) {
             let Some(entry) = zip.by_name(&lib.path) else { continue };
             let mut rd = zip.reader(entry).map_err(|e| herr(INSTALL_FAILED_CONTAINER_ERROR, &lib.path, e))?;
-            let mut buf = Vec::with_capacity(entry.size as usize);
-            rd.read_to_end(&mut buf).map_err(|e| herr(INSTALL_FAILED_CONTAINER_ERROR, &lib.path, e))?;
             let dst = format!("{}/{}", req.lib_dir, lib.name);
             let tmp = format!("{dst}.tmp");
             let mut f = std::fs::File::create(&tmp).map_err(|e| herr(INSTALL_FAILED_CONTAINER_ERROR, &dst, e))?;
-            f.write_all(&buf).map_err(|e| herr(INSTALL_FAILED_CONTAINER_ERROR, &dst, e))?;
+            // streamed: libroblox.so alone is 120 MB
+            std::io::copy(&mut rd, &mut f).map_err(|e| herr(INSTALL_FAILED_CONTAINER_ERROR, &lib.path, e))?;
+            f.flush().map_err(|e| herr(INSTALL_FAILED_CONTAINER_ERROR, &dst, e))?;
             drop(f);
             let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
             std::fs::rename(&tmp, &dst).map_err(|e| herr(INSTALL_FAILED_CONTAINER_ERROR, &dst, e))?;

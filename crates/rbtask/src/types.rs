@@ -402,6 +402,11 @@ pub struct StartOptions {
     pub avoid_move_to_front: bool,
     /// `ActivityOptions.setLaunchTaskId`: launch into this existing task.
     pub launch_task_id: Option<TaskId>,
+    /// `ActivityOptions.makeLaunchIntoPip(params)`: the new activity (started by an activity of the same task) goes
+    /// straight to picture-in-picture, with these params (`isLaunchIntoPip` set).
+    pub launch_into_pip: Option<crate::pip::PictureInPictureParams>,
+    /// `ActivityOptions.setDisallowEnterPictureInPictureWhileLaunching`: the activity being left must not auto-enter PiP.
+    pub disallow_enter_pip_while_launching: bool,
 }
 
 /// A `startActivity` request (`ActivityStarter.Request`, already resolved by the adapter).
@@ -552,4 +557,6 @@ pub struct RunningTaskInfo {
     pub visible: bool,
     pub focused: bool,
     pub last_active_time: u64,
+    /// `WindowConfiguration.WINDOWING_MODE_*` of the task (2 = pinned: the picture-in-picture window).
+    pub windowing_mode: i32,
 }

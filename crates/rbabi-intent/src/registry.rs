@@ -240,14 +240,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_unknown_app_parcelable_holding_a_binder_is_forwarded_with_its_object() {
+        // androidx.test's InstrumentationConnection puts an app-defined Parcelable around an IBinder into an Intent extra
+        let b = SpIBinder_for_test();
+        let mut p = Parcel::new();
+        p.write_i32(1); // one entry
+        p.write_string16(Some("k"));
+        p.write_i32(crate::value::VAL_PARCELABLE);
+        crate::util::write_length_prefixed(&mut p, |p| {
+            p.write_string16(Some("androidx.test.internal.runner.ParcelableBinderLike"));
+            p.write_i32(7);
+            p.write_strong_binder(Some(&b));
+            p.write_i32(8);
+        });
+        let mut q = Parcel::new();
+        q.append_from(&p, 0, p.data_size()).unwrap();
+        // read it back through Value::read of the entry
+        let mut r = Parcel::new();
+        r.write_i32(crate::value::VAL_PARCELABLE);
+        crate::util::write_length_prefixed(&mut r, |r| {
+            r.write_string16(Some("androidx.test.internal.runner.ParcelableBinderLike"));
+            r.write_i32(7);
+            r.write_strong_binder(Some(&b));
+            r.write_i32(8);
+        });
+        r.rewind();
+        let v = Value::read(&mut r).expect("an unknown parcelable with a binder is carried, not refused");
+        let Value::Parcelable(pv) = &v else { panic!("{v:?}") };
+        assert!(matches!(pv.payload, crate::value::Payload::Slice(_)), "{pv:?}");
+        let mut out = Parcel::new();
+        v.write(&mut out);
+        assert_eq!(out.object_count(), 1, "the binder object travels with the bytes");
+    }
+
     #[allow(non_snake_case)]
     fn SpIBinder_for_test() -> rbbinder::SpIBinder {
         crate::util::test_binder()
     }
 
     #[test]
-    fn unknown_binder_carrying_parcelable_is_refused_not_corrupted() {
-        // an unregistered class whose data holds a binder object
+    fn unknown_binder_carrying_parcelable_is_carried_with_its_object_not_corrupted() {
+        // an unregistered class whose data holds a binder object: it used to be refused (and with it the whole Intent: oracle workflow 4)
         let mut p = Parcel::new();
         p.write_i32(crate::value::VAL_PARCELABLE);
         write_length_prefixed(&mut p, |p| {
@@ -255,9 +289,13 @@ mod tests {
             p.write_strong_binder(Some(&SpIBinder_for_test()));
         });
         p.rewind();
-        let e = Value::read(&mut p).unwrap_err();
-        assert_eq!(e.status, rbbinder::status::BAD_TYPE);
-        assert!(e.message.contains("com.example.HoldsBinder"), "{e}");
+        let v = Value::read(&mut p).unwrap();
+        let Value::Parcelable(pv) = &v else { panic!("{v:?}") };
+        assert_eq!(pv.class_name, "com.example.HoldsBinder");
+        assert!(matches!(pv.payload, crate::value::Payload::Slice(_)));
+        let mut out = Parcel::new();
+        v.write(&mut out);
+        assert_eq!(out.object_count(), 1);
     }
 
     #[test]

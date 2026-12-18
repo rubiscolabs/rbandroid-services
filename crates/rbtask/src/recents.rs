@@ -253,6 +253,7 @@ impl TaskManager {
                     visible: t.visible,
                     focused: focused == Some(tid),
                     last_active_time: t.last_active_time,
+                    windowing_mode: t.config.windowing_mode,
                 }
             })
             .collect()

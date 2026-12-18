@@ -110,7 +110,8 @@ fn many_sessions_in_threads_with_a_shell_thread_resizing() {
         shell.join().unwrap();
         all
     });
-    // everything is torn down
+    // everything is torn down (the last frame of an activity whose window was removed waits for a replacement: none comes)
+    rig.svc.with_wm(|wm| wm.drop_lingering());
     assert_eq!(rig.svc.tracked_window_count(), 0);
     assert_eq!(rig.input.registered_count(), 0);
     assert!(rig.svc.read_wm(|wm| wm.live_layers().is_empty() && wm.window_count() == 0));

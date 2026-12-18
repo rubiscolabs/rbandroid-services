@@ -35,6 +35,11 @@ fn unsupported_ok<T>() -> Result<T> {
 }
 
 impl IPackageManager for PmBinder {
+    /// `getPropertyAsUser`: manifest `<property>` elements are not kept by rbpm yet, so nothing is found (the real service answers null for a missing
+    /// property and `PackageManager.getProperty` then throws `NameNotFoundException`; an unsupported answer was a RuntimeException in the app).
+    fn get_property_as_user(&self, _property_name: &str, _package_name: &str, _class_name: &str, _user_id: i32) -> Result<Option<rbabi_pm::misc::Property>> {
+        Ok(None)
+    }
     fn check_package_startable(&self, package_name: &str, user_id: i32) -> Result<()> {
         let c = self.c();
         let u = self.u(c, user_id, "checkPackageStartable")?;

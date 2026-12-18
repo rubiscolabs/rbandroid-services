@@ -3,6 +3,22 @@
 version = 4
 
 [[package]]
+name = "ab_glyph"
+version = "0.2.33"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b197ad61b81eb8cd7e6feaab2e6c3bbca6c3a6f0ab37555c193658a7ff2bffe9"
+dependencies = [
+ "ab_glyph_rasterizer",
+ "owned_ttf_parser",
+]
+
+[[package]]
+name = "ab_glyph_rasterizer"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -28,6 +44,12 @@ checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
 dependencies = [
  "generic-array",
 ]
+
+[[package]]
+name = "byteorder-lite"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f1fe948ff07f4bd06c30984e69f5b4899c516a3ef74f34df92a2df2ab535495"
 
 [[package]]
 name = "cfg-if"
@@ -200,10 +222,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "image-webp"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c8d2831f3eb9706eeac62164959a288f12c047a3c53b353c6c00d5d60eb5c7f"
+dependencies = [
+ "byteorder-lite",
+ "quick-error",
+]
+
+[[package]]
+name = "itoa"
+version = "1.0.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "md-5"
+version = "0.10.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf"
+dependencies = [
+ "cfg-if",
+ "digest",
+]
+
+[[package]]
+name = "memchr"
+version = "2.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "miniz_oxide"
@@ -213,6 +267,15 @@ checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
 dependencies = [
  "adler2",
  "simd-adler32",
+]
+
+[[package]]
+name = "owned_ttf_parser"
+version = "0.25.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9940e65afd456f5d960fb31337ddc19f3ab0d29683527145bde9b68d6a1cf17f"
+dependencies = [
+ "ttf-parser",
 ]
 
 [[package]]
@@ -256,6 +319,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "353e1ca18966c16d9deb1c69278edbc5f194139612772bd9537af60ac231e1e6"
 dependencies = [
  "elliptic-curve",
+]
+
+[[package]]
+name = "proc-macro2"
+version = "1.0.107"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
+dependencies = [
+ "unicode-ident",
+]
+
+[[package]]
+name = "quick-error"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3"
+
+[[package]]
+name = "quote"
+version = "1.0.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
+dependencies = [
+ "proc-macro2",
 ]
 
 [[package]]
@@ -309,6 +396,7 @@ dependencies = [
  "rbabi-app",
  "rbabi-base",
  "rbabi-intent",
+ "rbabi-notif",
  "rbabi-window",
  "rbbinder",
 ]
@@ -393,11 +481,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "rbautofill"
+version = "0.1.0"
+
+[[package]]
 name = "rbbcast"
 version = "0.1.0"
 
 [[package]]
 name = "rbbinder"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "rbbio-bridge"
+version = "0.1.0"
+dependencies = [
+ "rbbinder",
+ "serde_json",
+]
+
+[[package]]
+name = "rbdesk"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rbpm",
+ "rbsf",
+ "rbshell",
+ "rbwayland",
+]
+
+[[package]]
+name = "rbfiles"
 version = "0.1.0"
 dependencies = [
  "libc",
@@ -411,6 +529,14 @@ dependencies = [
  "rbbinder",
  "rbsf",
  "rbsm",
+]
+
+[[package]]
+name = "rbhaptics"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rbshell",
 ]
 
 [[package]]
@@ -527,6 +653,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rbsensor"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rbshell",
+]
+
+[[package]]
 name = "rbserver"
 version = "0.1.0"
 dependencies = [
@@ -540,8 +674,14 @@ dependencies = [
  "rbabi-pm",
  "rbabi-window",
  "rbaidl",
+ "rbapk",
+ "rbaudio",
+ "rbautofill",
  "rbbcast",
  "rbbinder",
+ "rbdesk",
+ "rbfiles",
+ "rbhaptics",
  "rbifaces",
  "rbime",
  "rbinput",
@@ -554,11 +694,14 @@ dependencies = [
  "rbpm",
  "rbproc",
  "rbprops",
+ "rbsensor",
  "rbsf",
  "rbshell",
  "rbshell-api",
  "rbsm",
  "rbsvc-am",
+ "rbsvc-audio",
+ "rbsvc-autofill",
  "rbsvc-ime",
  "rbsvc-net",
  "rbsvc-notify",
@@ -568,7 +711,9 @@ dependencies = [
  "rbsvc-window",
  "rbtap",
  "rbtask",
+ "rbvpn",
  "rbwayland",
+ "rbwebview",
  "rbwm",
 ]
 
@@ -586,11 +731,14 @@ name = "rbshell"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "image-webp",
  "libc",
  "rbabi-intent",
  "rbabi-notif",
  "rbapk",
+ "rbautofill",
  "rbbinder",
+ "rbfiles",
  "rbime",
  "rbinput",
  "rbnet",
@@ -598,6 +746,7 @@ dependencies = [
  "rbperm",
  "rbpm",
  "rbshell-api",
+ "rbsvc-autofill",
  "rbsvc-ime",
  "rbsvc-net",
  "rbsvc-notify",
@@ -605,6 +754,7 @@ dependencies = [
  "rbsvc-pm",
  "rbsvc-task",
  "rbtask",
+ "rbvpn",
  "rbwm",
 ]
 
@@ -641,6 +791,26 @@ dependencies = [
  "rbifaces",
  "rbproc",
  "rbsm",
+]
+
+[[package]]
+name = "rbsvc-audio"
+version = "0.1.0"
+
+[[package]]
+name = "rbsvc-autofill"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rbabi-app",
+ "rbabi-base",
+ "rbabi-intent",
+ "rbabi-pm",
+ "rbaidl",
+ "rbautofill",
+ "rbbinder",
+ "rbsm",
+ "rbsvc-ime",
 ]
 
 [[package]]
@@ -713,7 +883,9 @@ dependencies = [
 name = "rbsvc-pm"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "libc",
+ "md-5",
  "rbabi-app",
  "rbabi-base",
  "rbabi-intent",
@@ -726,6 +898,8 @@ dependencies = [
  "rbpm",
  "rbshell-api",
  "rbsm",
+ "sha1",
+ "sha2",
 ]
 
 [[package]]
@@ -737,6 +911,7 @@ dependencies = [
  "rbabi-base",
  "rbabi-intent",
  "rbabi-lifecycle",
+ "rbabi-notif",
  "rbabi-window",
  "rbaidl",
  "rbbinder",
@@ -777,12 +952,27 @@ name = "rbtask"
 version = "0.1.0"
 
 [[package]]
-name = "rbwayland"
+name = "rbvpn"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rbnet",
+ "rbshell-api",
+ "rbsvc-net",
+]
+
+[[package]]
+name = "rbwayland"
+version = "0.1.0"
+dependencies = [
+ "ab_glyph",
+ "libc",
  "rbsf",
 ]
+
+[[package]]
+name = "rbwebview"
+version = "0.1.0"
 
 [[package]]
 name = "rbwm"
@@ -810,6 +1000,48 @@ dependencies = [
  "pkcs8",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "serde"
+version = "1.0.230"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
+name = "serde_core"
+version = "1.0.230"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
+dependencies = [
+ "serde_derive",
+]
+
+[[package]]
+name = "serde_derive"
+version = "1.0.230"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
+name = "serde_json"
+version = "1.0.157"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+dependencies = [
+ "itoa",
+ "memchr",
+ "serde",
+ "serde_core",
+ "zmij",
 ]
 
 [[package]]
@@ -867,10 +1099,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
+name = "syn"
+version = "3.0.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "unicode-ident",
+]
+
+[[package]]
+name = "ttf-parser"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+
+[[package]]
+name = "unicode-ident"
+version = "1.0.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "version_check"
@@ -895,3 +1150,9 @@ name = "zlib-rs"
 version = "0.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
+
+[[package]]
+name = "zmij"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"

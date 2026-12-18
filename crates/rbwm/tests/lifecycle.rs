@@ -66,14 +66,18 @@ fn full_window_lifecycle_add_relayout_draw_visible_resize_remove() {
     assert_eq!(config.merged.window.windowing_mode, wmode::WINDOWING_MODE_FREEFORM);
     assert!(e.iter().any(|e| matches!(e, Effect::SetLayerGeometry { size: (800, 1200), .. })));
 
-    // remove: hidden, destroyed once, shell told
+    // remove: the shell is told at once; the layer of a window of a visible activity stays (its last frame, until the activity's next
+    // window drew: tests/closing.rs) and goes hidden, then destroyed once
     wm.take_effects();
     wm.remove_window(APP_SESSION, WindowId(500));
-    let e = wm.take_effects();
+    let mut e = wm.take_effects();
+    assert!(!e.iter().any(|e| matches!(e, Effect::DestroyLayer { .. })));
+    wm.drop_lingering();
+    e.extend(wm.take_effects());
     let hide = e.iter().position(|e| matches!(e, Effect::SetLayerVisible { visible: false, .. })).unwrap();
     let destroy = e.iter().position(|e| matches!(e, Effect::DestroyLayer { layer: l, .. } if *l == layer)).unwrap();
     let removed = e.iter().position(|e| matches!(e, Effect::WindowRemoved { .. })).unwrap();
-    assert!(hide < destroy && destroy < removed);
+    assert!(hide < destroy && removed < hide);
     assert!(wm.live_layers().is_empty());
     assert_eq!(wm.focused_window(0), None);
     assert!(e.iter().any(|e| matches!(e, Effect::FocusChanged { lost: Some(l), gained: None, .. } if *l == WindowId(500))));

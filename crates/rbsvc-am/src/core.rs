@@ -167,6 +167,8 @@ pub struct State {
     cookie_gc: Vec<(u64, i32, Option<String>, u64, Option<u64>)>,
     /// `ActiveInstrumentation`s (`am instrument`): what to tell the shell's `IInstrumentationWatcher` when the process finishes or dies.
     pub(crate) instr: HashMap<pm::ProcId, ActiveInstr>,
+    /// `ProcessRecord.mPkgDeps`: packages a process depends on (the WebView provider, `addPackageDependency`), by pid.
+    pub(crate) pkg_deps: HashMap<i32, std::collections::BTreeSet<String>>,
 }
 
 /// One running instrumentation (`ActivityManagerService.mActiveInstrumentation`).
@@ -175,6 +177,9 @@ pub(crate) struct ActiveInstr {
     pub watcher: Option<SpIBinder>,
     pub target_package: String,
     pub user: i32,
+    /// The target app's uid and the uid that started the instrumentation (WindowManagerService.hasTouchModePermission: the instrumentation source's permissions count).
+    pub app_uid: i32,
+    pub source_uid: i32,
 }
 
 impl State {
@@ -325,6 +330,7 @@ impl Core {
             next_notif: 1,
             cookie_gc: Vec::new(),
             instr: HashMap::new(),
+            pkg_deps: HashMap::new(),
         };
         let starts = crate::startq::StartQueue::new(opts.starts.clone());
         let core = Arc::new_cyclic(|me| Core {
@@ -681,7 +687,8 @@ impl Core {
             args.autofill_options = boot.autofill_options(info.uid);
             args.content_capture_options = boot.content_capture_options(info.uid);
         }
-        args.disabled_compat_changes = Some(a.disabled_compat_changes.clone());
+        // PlatformCompat: the changes that are off for this app (target SDK), unless the process manager already decided
+        args.disabled_compat_changes = Some(if a.disabled_compat_changes.is_empty() { crate::compat::disabled_for(info.target_sdk_version) } else { a.disabled_compat_changes.clone() });
         args.loggable_compat_changes = Some(a.loggable_compat_changes.clone());
         args.log_change_checks_to_stats_d = a.log_change_checks_to_statsd;
         args.serialized_system_font_map = boot.font_map();
@@ -730,6 +737,10 @@ impl Core {
         }
         for req in ready.fork {
             let (seq, proc) = (req.start_seq, req.proc);
+            if req.isolated && rbproc::consts::is_isolated_uid(req.uid) {
+                // before the fork: the new process's first `getPackageInfo` must already see what its owner sees
+                self.host.packages.add_isolated_uid(req.uid, req.owner_uid);
+            }
             self.push(
                 Lane::Zygote,
                 Box::new(move |core| match core.host.starter.start(&req) {
@@ -774,6 +785,8 @@ impl Core {
             }
             E::KillProcess(k) => {
                 let (pid, uid, why) = (k.pid, k.uid, k.description.clone());
+                // why a process was killed is the first question when an app "just closes": say it (the kill itself leaves no trace in the app)
+                self.trace(&format!("kill pid={pid} uid={uid} process={} reason={} {why}", k.process_name, k.reason));
                 self.push(
                     Lane::Kernel,
                     Box::new(move |core| {
@@ -813,7 +826,11 @@ impl Core {
             E::ScheduleCreateService { thread, service, info, process_state } => {
                 let token = st.service_token(service);
                 let full = self.stores.lock().unwrap().services.get(&info.handle).map(|s| (**s).clone());
-                let Some(full) = full else { return };
+                let Some(full) = full else {
+                    self.trace(&format!("scheduleCreateService: no service info for handle {:?}", info.handle));
+                    return;
+                };
+                self.trace(&format!("scheduleCreateService {:?} (token {:?})", full.component.application_info.item.package_name, token));
                 let compat = self.host.boot.compat_info(&full.component.application_info);
                 self.app_call(st, thread, "scheduleCreateService", move |p| {
                     p.schedule_create_service(&token, &full, &compat, process_state)
@@ -910,7 +927,11 @@ impl Core {
             }
             E::ProcessDied(d) => {
                 self.release_start(d.proc, now);
+                if rbproc::consts::is_isolated_uid(d.uid) {
+                    self.host.packages.remove_isolated_uid(d.uid);
+                }
                 if let Some(i) = st.instr.remove(&d.proc) {
+                    self.host.perms.instrumentation_finished(i.app_uid);
                     // handleAppDiedLocked: finishInstrumentationLocked(app, RESULT_CANCELED, "Process crashed.")
                     let mut b = Bundle::new();
                     b.put_string("shortMsg", "Process crashed.");

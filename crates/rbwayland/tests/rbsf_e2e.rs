@@ -38,7 +38,7 @@ impl World {
         let sf = SurfaceFlinger::new(ServerConfig::default(), Box::new(host));
         let windows = WindowRegistry::new();
         let rec = Arc::new(Rec::default());
-        let deps = Deps { sf: Arc::new(sf.clone()), windows: windows.clone(), sizes: rec.clone(), closes: rec.clone(), outputs: rec.clone(), input: None };
+        let deps = Deps { sf: Arc::new(sf.clone()), windows: windows.clone(), sizes: rec.clone(), closes: rec.clone(), outputs: rec.clone(), input: None, data: None };
         let handle = link.spawn(cfg, deps).unwrap();
         assert!(handle.wait_status(Status::Up, Duration::from_secs(5)));
         let client = sf.with_core(|c| c.create_client(1234, 10000));

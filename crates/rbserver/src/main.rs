@@ -11,7 +11,8 @@ use rbserver::{Server, stub::TraceLog};
 
 fn usage() -> ! {
     eprintln!(
-        "usage: rbserver [--device /dev/binder] [--data /data] [--root /] [--stubs] [--zygote-socket PATH] [--bg-allow PKG]...\n               [--display WxH@DPI] [--confirm accept|prompt] [--no-scan] [--quiet] [--property-socket PATH]\n               [--start-concurrency N]   (bounded process start queue, default 3, 0 = unbounded)\n               [--wayland] [--shell-bus | --no-shell-bus]   (--shell-bus = RB_SHELL=1: the Rubisco shell over the session D-Bus, docs/SYSTEM.md)"
+        "usage: rbserver [--device /dev/binder] [--data /data] [--root /] [--stubs] [--zygote-socket PATH] [--bg-allow PKG]...\n               [--display WxH@DPI] [--confirm accept|prompt] [--no-scan] [--quiet] [--property-socket PATH]\n               [--google none|microg|image] [--google-src DIR] [--google-store fakestore|none] [--location-host HOST:PORT]\n               [--start-concurrency N]   (bounded process start queue, default 3, 0 = unbounded)\n               [--insets-profile phone|desktop|file:PATH|shell] [--insets-ctl FILE] [--pip-ctl FILE] [--insets-debug] [--no-starting-window]   (the device's safe area for apps, docs/core/rbshell.md 5.8)
+               [--wayland] [--desktop-dir DIR] [--shell-bus | --no-shell-bus]   (--shell-bus = RB_SHELL=1: the Rubisco shell over the session D-Bus, docs/SYSTEM.md)"
     );
     std::process::exit(2);
 }
@@ -35,10 +36,39 @@ fn main() {
             "--bg-allow" => o.bg_allow.push(val("--bg-allow")),
             "--property-socket" => o.property_socket = val("--property-socket"),
             "--no-scan" => o.no_scan = true,
+            // Rubisco's Google services policy (docs/GOOGLE.md): none | microg | image; unset = microg when the pinned sources exist
+            "--google" => match rbserver::google::Mode::parse(&val("--google")) {
+                Some(m) => o.google = Some(m),
+                None => usage(),
+            },
+            "--google-src" => o.google_src = val("--google-src"),
+            "--location-host" => o.location_host = Some(val("--location-host")),
+            "--google-store" => match val("--google-store").as_str() {
+                "fakestore" => o.google_fake_store = true,
+                "none" => o.google_fake_store = false,
+                _ => usage(),
+            },
             "--quiet" => o.verbose = false,
             "--wayland" => o.wayland = true,
             "--shell-bus" => o.shell_bus = true,
             "--no-shell-bus" => o.shell_bus = false,
+            "--desktop-dir" => o.desktop_dir = Some(val("--desktop-dir")),
+            "--insets-profile" => match rbserver::insetsglue::Profile::parse(&val("--insets-profile")) {
+                Ok(p) => o.insets_profile = Some(p),
+                Err(e) => {
+                    eprintln!("rbserver: {e}");
+                    usage()
+                }
+            },
+            "--insets-ctl" => o.insets_ctl = Some(val("--insets-ctl")),
+            "--pip-ctl" => o.pip_ctl = Some(val("--pip-ctl")),
+            "--insets-debug" => o.insets_debug = true,
+            "--text-input" => match val("--text-input").as_str() {
+                "on" => o.text_input = Some(true),
+                "off" => o.text_input = Some(false),
+                _ => usage(),
+            },
+            "--no-starting-window" => o.no_starting_window = true,
             "--confirm" => match val("--confirm").as_str() {
                 "accept" => o.auto_confirm = true,
                 "prompt" => o.auto_confirm = false,

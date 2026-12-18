@@ -762,6 +762,29 @@ fn rbwm_calls_drive_the_service_through_the_glue() {
 }
 
 #[test]
+fn the_late_bridge_forwards_once_the_service_exists_and_drops_what_came_before() {
+    // rbserver installs the window service first (its `ImeBridge` is this one) and creates the IME service later
+    use rbsvc_ime::rbwm_glue::LateImeBridge;
+    use rbwm::{ImeBridge, WindowId};
+    let s = focused();
+    let id = w(&s.wd.tokens, &s.app.window);
+    let mut late = LateImeBridge::new();
+    s.wd.shell.take();
+    assert!(!late.ime_requested_changed(Some(WindowId(id.0)), true, None), "before attach: dropped");
+    late.window_focus_lost(WindowId(id.0));
+    assert!(s.wd.shell.ime_effects().is_empty(), "nothing reached the service: {:?}", s.wd.shell.ime_effects());
+    late.attach(&s.wd.svc);
+    assert!(late.ime_requested_changed(Some(WindowId(id.0)), true, None));
+    assert!(s.wd.shell.ime_effects().iter().any(|e| matches!(e, ImeEffect::Show { .. })), "the app's request shows the keyboard");
+    s.wd.shell.take();
+    // and the way back: the window the keyboard is for loses the focus
+    late.window_focus_lost(WindowId(id.0));
+    assert!(s.wd.shell.ime_effects().iter().any(|e| matches!(e, ImeEffect::Hide { .. })), "focus loss hides it");
+    late.window_removed(WindowId(id.0));
+    s.wd.svc.read_core(|c| c.check_invariants().unwrap());
+}
+
+#[test]
 fn the_window_manager_ids_come_from_its_own_table_when_given() {
     struct Fixed;
     impl WindowTokens for Fixed {

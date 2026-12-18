@@ -270,6 +270,9 @@ impl SplitBuilder {
                 debuggable: base.application.debuggable,
                 size: 100_000,
                 class_loader_name: None,
+                split_types: vec![],
+                required_split_types: vec![],
+                has_code: true,
             },
         }
     }
@@ -293,6 +296,15 @@ impl SplitBuilder {
     }
     pub fn revision(mut self, r: i32) -> Self {
         self.lite.revision_code = r;
+        self
+    }
+    /// `android:splitTypes` of this split (`base__abi`).
+    pub fn split_types(mut self, t: &[&str]) -> Self {
+        self.lite.split_types = t.iter().map(|s| s.to_string()).collect();
+        self
+    }
+    pub fn no_code(mut self) -> Self {
+        self.lite.has_code = false;
         self
     }
     pub fn build(self) -> ApkLite {
@@ -522,6 +534,12 @@ impl RecordingHost {
     }
     pub fn set_features(&self, f: &[(&str, i32)]) {
         self.state.lock().unwrap().features = f.iter().map(|(n, v)| FeatureInfo { name: Some(n.to_string()), version: *v, gl_es_version: 0 }).collect();
+    }
+    /// The nameless `reqGlEsVersion` entry the platform adds to `getSystemAvailableFeatures` (put FIRST here on purpose: the package manager must move it last).
+    pub fn set_features_with_gl_entry_first(&self, f: &[(&str, i32)], gl_es_version: u32) {
+        let mut v = vec![FeatureInfo { name: None, version: 0, gl_es_version }];
+        v.extend(f.iter().map(|(n, ver)| FeatureInfo { name: Some(n.to_string()), version: *ver, gl_es_version: 0 }));
+        self.state.lock().unwrap().features = v;
     }
     pub fn grant_uid_permission(&self, uid: i32, perm: &str) {
         self.state.lock().unwrap().uid_permissions.entry(uid).or_default().push(perm.to_string());

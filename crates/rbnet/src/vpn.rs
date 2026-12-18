@@ -51,6 +51,81 @@ impl Store for MemStore {
     }
 }
 
+/// A [`Store`] in a directory: one file per key (the key's `/` become `__`), written atomically (tmp + rename), so consent,
+/// always-on and scope settings survive a restart of the system server.
+#[derive(Debug, Clone)]
+pub struct DirStore(pub std::path::PathBuf);
+
+impl DirStore {
+    pub fn new(dir: impl Into<std::path::PathBuf>) -> DirStore {
+        let d = dir.into();
+        let _ = std::fs::create_dir_all(&d);
+        DirStore(d)
+    }
+    fn path(&self, key: &str) -> std::path::PathBuf {
+        // keys are `vpn/consent/0`, `vpn/exclusion/0/org.pkg`: never a path escape
+        self.0.join(key.replace(['/', '\\'], "__").replace("..", "_"))
+    }
+}
+
+impl Store for DirStore {
+    fn read(&self, key: &str) -> Option<String> {
+        std::fs::read_to_string(self.path(key)).ok()
+    }
+    fn write(&mut self, key: &str, value: &str) {
+        let p = self.path(key);
+        let tmp = p.with_extension("tmp");
+        if std::fs::write(&tmp, value).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
+        }
+    }
+}
+
+/// Who a VPN session's traffic is offered to (the Rubisco addition to `Vpn.java`).
+///
+/// * `AndroidOnly` (the default, and what every Android phone does): the tunnel carries the uids of its `VpnConfig` (Android apps).
+/// * `System`: the whole Rubisco OS (Linux apps, the shell, system daemons) goes through the tunnel too: `rbvpn` installs the host
+///   side. Moving to `System` is a privilege escalation of the VPN app (it sees all the device's traffic) and needs the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PartialOrd, Ord, Hash)]
+pub enum VpnScope {
+    #[default]
+    AndroidOnly,
+    System,
+}
+
+impl VpnScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VpnScope::AndroidOnly => "android-only",
+            VpnScope::System => "system",
+        }
+    }
+    pub fn parse(s: &str) -> Option<VpnScope> {
+        match s {
+            "android-only" | "android_only" | "android" => Some(VpnScope::AndroidOnly),
+            "system" => Some(VpnScope::System),
+            _ => None,
+        }
+    }
+}
+
+/// Where a scope change comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeAuthority {
+    /// The user decided in the trusted shell UI (or the shell's own prompt just returned "accepted").
+    User,
+    /// Anyone else (a D-Bus client, the CLI): moving to `System` needs the user's consent first.
+    Unconfirmed,
+}
+
+/// What `set_vpn_scope` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeOutcome {
+    Applied,
+    /// A consent request was raised (`Effect::RequestVpnScopeConsent`); the answer comes with `vpn_scope_consent_result`.
+    NeedsConsent,
+}
+
 /// `com.android.internal.net.VpnConfig` (parcel order: user, interfaze, session, mtu, addresses,
 /// routes, dnsServers, searchDomains, allowedApplications, disallowedApplications, configureIntent,
 /// startTime, legacy, blocking, allowBypass, allowIPv4, allowIPv6, isMetered,
@@ -135,6 +210,14 @@ pub struct Vpn {
     pub consented: BTreeSet<String>,
     /// Consent dialogs requested but not answered yet.
     pub pending_consent: BTreeSet<String>,
+    /// Who the running session is offered to (reset to `AndroidOnly` whenever the session or the prepared package changes).
+    pub scope: VpnScope,
+    /// Packages the user allowed to route the whole device ("always for this app"); persisted.
+    pub scope_consented: BTreeSet<String>,
+    /// System-scope consent requests raised and not answered yet.
+    pub pending_scope_consent: BTreeSet<String>,
+    /// `setAppExclusionList`: apps that never use a package's VPN (persisted per VPN package).
+    pub app_exclusions: BTreeMap<String, Vec<String>>,
 }
 
 impl Vpn {
@@ -155,6 +238,10 @@ impl Vpn {
             blocked_told: Vec::new(),
             consented: BTreeSet::new(),
             pending_consent: BTreeSet::new(),
+            scope: VpnScope::AndroidOnly,
+            scope_consented: BTreeSet::new(),
+            pending_scope_consent: BTreeSet::new(),
+            app_exclusions: BTreeMap::new(),
         }
     }
     fn is_running(&self) -> bool {
@@ -180,6 +267,17 @@ pub struct VpnStatus {
     pub allow_bypass: bool,
     pub always_on: bool,
     pub lockdown: bool,
+    /// Who the session is offered to (see [`VpnScope`]).
+    pub scope: VpnScope,
+    /// `VpnConfig.startTime` (ms since the network system started).
+    pub start_time_ms: i64,
+    /// The uids the VPN network applies to (`NetworkCapabilities.getUids`).
+    pub uid_ranges: Vec<UidRange>,
+    /// `allowBypass && !lockdown`.
+    pub bypassable: bool,
+    /// A system-scope consent request is open.
+    pub scope_pending: bool,
+    pub search_domains: Vec<String>,
 }
 
 /// `Vpn.createUidRangeForUser`.
@@ -252,7 +350,18 @@ impl ConnectivityService {
             allow_bypass: cfg.allow_bypass,
             always_on: v.always_on,
             lockdown: v.lockdown,
+            scope: v.scope,
+            start_time_ms: cfg.start_time,
+            uid_ranges: self.networks.get(&net_id).and_then(|n| n.declared_caps.uids.clone()).unwrap_or_default(),
+            bypassable: cfg.allow_bypass && !v.lockdown,
+            scope_pending: v.pending_scope_consent.contains(&v.package),
+            search_domains: lp.domains.as_deref().map(|d| d.split_whitespace().map(str::to_string).collect()).unwrap_or_default(),
         })
+    }
+
+    /// Every user's running VPN (the shell lists them; Rubisco has one device user, so normally zero or one).
+    pub fn vpn_statuses(&self) -> Vec<VpnStatus> {
+        self.vpns.keys().filter_map(|u| self.vpn_status(*u)).collect()
     }
 
     /// Read-only view of a user's VPN state.
@@ -267,8 +376,21 @@ impl ConnectivityService {
         let consented: BTreeSet<String> =
             self.store.read(&consent_key).map(|s| s.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()).unwrap_or_default();
         let always = self.store.read(&format!("vpn/always_on/{user_id}"));
+        let scope_ok: BTreeSet<String> =
+            self.store.read(&format!("vpn/scope/{user_id}")).map(|s| s.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()).unwrap_or_default();
+        let excl_pkgs: Vec<String> =
+            self.store.read(&format!("vpn/exclusion_pkgs/{user_id}")).map(|s| s.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()).unwrap_or_default();
+        let exclusions: BTreeMap<String, Vec<String>> = excl_pkgs
+            .into_iter()
+            .map(|p| {
+                let l = self.store.read(&format!("vpn/exclusion/{user_id}/{p}")).map(|s| s.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()).unwrap_or_default();
+                (p, l)
+            })
+            .collect();
         let v = self.vpn_entry(user_id);
         v.consented = consented;
+        v.scope_consented = scope_ok;
+        v.app_exclusions = exclusions;
         if let Some(s) = always {
             // "package\nlockdown(0|1)\nallowlist,comma,separated"
             let mut l = s.lines();
@@ -424,6 +546,8 @@ impl ConnectivityService {
             v.owner_uid = uid;
             v.package_targets_q = targets_q;
             v.config = None;
+            v.scope = VpnScope::AndroidOnly;
+            v.pending_scope_consent.clear();
         }
         self.push(Effect::Netd(NetdOp::NetworkSetProtect { uid, allow: true }));
         self.update_vpn_state(user_id, DetailedState::Disconnected);
@@ -441,6 +565,8 @@ impl ConnectivityService {
         v.config = None;
         v.interface = None;
         v.connection_class = None;
+        v.scope = VpnScope::AndroidOnly;
+        v.pending_scope_consent.clear();
     }
 
     /// `agentDisconnect()` = `updateState(DISCONNECTED)`: unregister the network agent.
@@ -581,7 +707,17 @@ impl ConnectivityService {
         nc.owner_uid = owner;
         nc.administrator_uids = vec![owner];
         let allowed = cfg.allowed_applications.as_ref().map(|a| Self::apps_uids(host, a, user_id));
-        let disallowed = cfg.disallowed_applications.as_ref().map(|a| Self::apps_uids(host, a, user_id));
+        // `setAppExclusionList`: the user's per-app exclusions add to what the app itself disallowed (never to an allow-list VPN)
+        let excluded = self.vpns[&user_id].app_exclusions.get(&pkg).filter(|l| !l.is_empty());
+        let disallowed = match (&cfg.disallowed_applications, excluded, &cfg.allowed_applications) {
+            (d, Some(e), None) => {
+                let mut all: Vec<String> = d.clone().unwrap_or_default();
+                all.extend(e.iter().cloned());
+                Some(Self::apps_uids(host, &all, user_id))
+            }
+            (Some(d), _, _) => Some(Self::apps_uids(host, d, user_id)),
+            _ => None,
+        };
         nc.set_uids(Some(user_ranges(user_id, allowed.as_deref(), disallowed.as_deref())));
         nc.transport_info = Some(VpnTransportInfo {
             vpn_type: TYPE_VPN_SERVICE,
@@ -791,6 +927,173 @@ impl ConnectivityService {
             }
             self.cleanup_vpn_state(u);
         }
+    }
+
+    // ------------------------------------------------------------------ scope (Rubisco): who the tunnel serves
+
+    /// Offers the running VPN's tunnel to the whole system (`VpnScope::System`) or back to Android only.
+    ///
+    /// Going back to `AndroidOnly` is always allowed (it removes privilege) and, when `remember` is true, also forgets a saved
+    /// consent. `System` needs the user: [`ScopeAuthority::User`] (the shell's own UI) applies it at once; anything else
+    /// ([`ScopeAuthority::Unconfirmed`]) applies it only if the user saved a consent for this package, otherwise it raises
+    /// `Effect::RequestVpnScopeConsent` and returns [`ScopeOutcome::NeedsConsent`]. `remember` (honoured for `User` only) saves the
+    /// consent so a later session of the same package comes up with `System` at once.
+    pub fn set_vpn_scope(&mut self, user_id: i32, scope: VpnScope, authority: ScopeAuthority, remember: bool) -> NetResult<ScopeOutcome> {
+        self.vpn_entry(user_id);
+        if !self.vpns[&user_id].is_running() {
+            return Err(NetError::IllegalState("no VPN is running".into()));
+        }
+        let package = self.vpns[&user_id].package.clone();
+        match scope {
+            VpnScope::AndroidOnly => {
+                if remember && self.vpns.get_mut(&user_id).unwrap().scope_consented.remove(&package) {
+                    self.save_scope_consent(user_id);
+                }
+                self.apply_scope(user_id, VpnScope::AndroidOnly);
+                Ok(ScopeOutcome::Applied)
+            }
+            VpnScope::System => {
+                let saved = self.vpns[&user_id].scope_consented.contains(&package);
+                if authority == ScopeAuthority::User || saved {
+                    if authority == ScopeAuthority::User && remember && self.vpns.get_mut(&user_id).unwrap().scope_consented.insert(package.clone()) {
+                        self.save_scope_consent(user_id);
+                    }
+                    self.apply_scope(user_id, VpnScope::System);
+                    Ok(ScopeOutcome::Applied)
+                } else {
+                    if self.vpns.get_mut(&user_id).unwrap().pending_scope_consent.insert(package.clone()) {
+                        self.push(Effect::RequestVpnScopeConsent { package, user_id });
+                    }
+                    Ok(ScopeOutcome::NeedsConsent)
+                }
+            }
+        }
+    }
+
+    /// The shell's answer to `Effect::RequestVpnScopeConsent`. A grant applies to the session that was asked about: if the VPN
+    /// of that package is not the running one any more (it was replaced while the prompt was open) nothing changes.
+    pub fn vpn_scope_consent_result(&mut self, user_id: i32, package: &str, granted: bool) {
+        self.vpn_entry(user_id);
+        let was_pending = self.vpns.get_mut(&user_id).unwrap().pending_scope_consent.remove(package);
+        let v = &self.vpns[&user_id];
+        if granted && was_pending && v.is_running() && v.package == package {
+            self.apply_scope(user_id, VpnScope::System);
+        }
+    }
+
+    fn apply_scope(&mut self, user_id: i32, scope: VpnScope) {
+        let v = self.vpns.get_mut(&user_id).unwrap();
+        v.pending_scope_consent.remove(&v.package.clone());
+        if v.scope == scope {
+            return;
+        }
+        v.scope = scope;
+        let package = v.package.clone();
+        self.push(Effect::VpnScopeChanged { package: package.clone(), user_id, scope });
+        // the shell's indicator and the host side read `vpn_status`
+        self.push(Effect::VpnStatusChanged { package: Some(package), connected: true });
+    }
+
+    fn save_scope_consent(&mut self, user_id: i32) {
+        let s: Vec<String> = self.vpns[&user_id].scope_consented.iter().cloned().collect();
+        self.store.write(&format!("vpn/scope/{user_id}"), &s.join("\n"));
+    }
+
+    /// Ends the running VPN from the system side (the shell's "disconnect"): the same as another package being prepared
+    /// (`Vpn.prepareInternal(LEGACY_VPN)`): the app's `VpnService.onRevoke()` is called through `RevokeAndUnbindVpnService`, the tun
+    /// is reset, the network goes away. The consent stays (the user can connect again); an always-on VPN is restarted by the system
+    /// like on Android.
+    pub fn disconnect_vpn(&mut self, host: &dyn Host, user_id: i32) -> bool {
+        if !self.vpns.get(&user_id).is_some_and(|v| v.is_running()) {
+            return false;
+        }
+        let always = self.vpns[&user_id].always_on;
+        let pkg = self.vpns[&user_id].package.clone();
+        // an always-on VPN stays the prepared package (nobody else may take its place) and its service is started again
+        self.prepare_internal(host, user_id, if always { &pkg } else { LEGACY_VPN });
+        if always {
+            self.push(Effect::StartAlwaysOnVpnService { package: pkg, user_id });
+        }
+        true
+    }
+
+    /// `Vpn.setAppExclusionList(userId, vpnPackage, excluded)` (IVpnManager.setAppExclusionList): the listed apps never use the
+    /// package's VPN (they go out on the underlying network). A running VPN of that package gets a new network with the new uid ranges.
+    pub fn set_app_exclusion_list(&mut self, host: &dyn Host, c: &Caller, user_id: i32, vpn_package: &str, excluded: Vec<String>) -> NetResult<bool> {
+        self.enforce_cross_user(host, c, user_id)?;
+        self.enforce_control(host, c)?;
+        self.vpn_entry(user_id);
+        if host.package_uid(vpn_package, user_id).is_none() {
+            return Ok(false);
+        }
+        let mut excluded = excluded;
+        excluded.sort();
+        excluded.dedup();
+        {
+            let v = self.vpns.get_mut(&user_id).unwrap();
+            if excluded.is_empty() {
+                v.app_exclusions.remove(vpn_package);
+            } else {
+                v.app_exclusions.insert(vpn_package.to_string(), excluded.clone());
+            }
+        }
+        let pkgs: Vec<String> = self.vpns[&user_id].app_exclusions.keys().cloned().collect();
+        self.store.write(&format!("vpn/exclusion_pkgs/{user_id}"), &pkgs.join("\n"));
+        self.store.write(&format!("vpn/exclusion/{user_id}/{vpn_package}"), &excluded.join("\n"));
+        // a running VPN of that package: a new agent with the new ranges, the old one removed after
+        let v = &self.vpns[&user_id];
+        if v.is_running() && v.package == vpn_package {
+            let old = v.net_id;
+            self.vpns.get_mut(&user_id).unwrap().net_id = None;
+            self.vpn_agent_connect(host, user_id);
+            if let Some(o) = old {
+                self.disconnect_and_destroy(o);
+            }
+        }
+        Ok(true)
+    }
+
+    /// `getAppExclusionList`.
+    pub fn get_app_exclusion_list(&self, host: &dyn Host, c: &Caller, user_id: i32, vpn_package: &str) -> NetResult<Vec<String>> {
+        self.enforce_cross_user(host, c, user_id)?;
+        self.enforce_control(host, c)?;
+        Ok(self.vpns.get(&user_id).and_then(|v| v.app_exclusions.get(vpn_package).cloned()).unwrap_or_default())
+    }
+
+    /// `VpnProfileStore` (`putIntoVpnProfileStore` / `getFromVpnProfileStore` / `removeFromVpnProfileStore` / `listFromVpnProfileStore`):
+    /// the keystore of platform VPN profiles. Blobs are kept hex-encoded in the [`Store`]; the index of names in `vpn/profiles`.
+    pub fn profile_store_put(&mut self, c: &Caller, name: &str, blob: &[u8]) -> bool {
+        if c.uid != SYSTEM_UID && c.uid != ROOT_UID {
+            return false;
+        }
+        let mut names: BTreeSet<String> = self.store.read("vpn/profiles").map(|s| s.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()).unwrap_or_default();
+        names.insert(name.to_string());
+        self.store.write("vpn/profiles", &names.into_iter().collect::<Vec<_>>().join("\n"));
+        self.store.write(&format!("vpn/profile/{name}"), &blob.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        true
+    }
+    pub fn profile_store_get(&self, c: &Caller, name: &str) -> Option<Vec<u8>> {
+        if c.uid != SYSTEM_UID && c.uid != ROOT_UID {
+            return None;
+        }
+        let h = self.store.read(&format!("vpn/profile/{name}"))?;
+        (0..h.len() / 2).map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok()).collect()
+    }
+    pub fn profile_store_remove(&mut self, c: &Caller, name: &str) -> bool {
+        if c.uid != SYSTEM_UID && c.uid != ROOT_UID {
+            return false;
+        }
+        let mut names: BTreeSet<String> = self.store.read("vpn/profiles").map(|s| s.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()).unwrap_or_default();
+        let had = names.remove(name);
+        self.store.write("vpn/profiles", &names.into_iter().collect::<Vec<_>>().join("\n"));
+        self.store.write(&format!("vpn/profile/{name}"), "");
+        had
+    }
+    pub fn profile_store_list(&self, c: &Caller, prefix: &str) -> Vec<String> {
+        if c.uid != SYSTEM_UID && c.uid != ROOT_UID {
+            return vec![];
+        }
+        self.store.read("vpn/profiles").map(|s| s.lines().filter(|l| l.starts_with(prefix)).map(str::to_string).collect()).unwrap_or_default()
     }
 
     // ------------------------------------------------------------------ always-on / lockdown

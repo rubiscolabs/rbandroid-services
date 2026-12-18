@@ -195,11 +195,11 @@ pub fn create_android_ns(root: &Path) -> io::Result<i32> {
             msg.msg_iov = &mut iov;
             msg.msg_iovlen = 1;
             msg.msg_control = cbuf.as_mut_ptr().cast();
-            msg.msg_controllen = libc::CMSG_SPACE(8) as usize;
+            msg.msg_controllen = libc::CMSG_SPACE(8) as _; // `as _`: usize on glibc, u32 on musl
             let cm = libc::CMSG_FIRSTHDR(&msg);
             (*cm).cmsg_level = libc::SOL_SOCKET;
             (*cm).cmsg_type = libc::SCM_RIGHTS;
-            (*cm).cmsg_len = libc::CMSG_LEN(8) as usize;
+            (*cm).cmsg_len = libc::CMSG_LEN(8) as _;
             std::ptr::write_unaligned(libc::CMSG_DATA(cm) as *mut [i32; 2], [rfd, nfd]);
             if rfd < 0 || nfd < 0 || libc::sendmsg(sv[1], &msg, 0) < 0 {
                 libc::_exit(112);
@@ -221,7 +221,7 @@ pub fn create_android_ns(root: &Path) -> io::Result<i32> {
             msg.msg_iov = &mut iov;
             msg.msg_iovlen = 1;
             msg.msg_control = cbuf.as_mut_ptr().cast();
-            msg.msg_controllen = std::mem::size_of_val(&cbuf);
+            msg.msg_controllen = std::mem::size_of_val(&cbuf) as _;
             let mut tv = libc::timeval { tv_sec: 5, tv_usec: 0 };
             libc::setsockopt(sv[0], libc::SOL_SOCKET, libc::SO_RCVTIMEO, (&mut tv as *mut libc::timeval).cast(), std::mem::size_of::<libc::timeval>() as u32);
             if libc::recvmsg(sv[0], &mut msg, libc::MSG_CMSG_CLOEXEC) < 0 {
@@ -502,6 +502,13 @@ pub const RUN_TIMEOUT_S: u32 = 20;
 
 /// Run a command to completion in the Android root as `uid`; returns (status, combined output).
 pub fn run_in_root(root: &Path, argv: &[&str], env: &BTreeMap<String, String>, uid: u32, gid: u32, groups: &[u32]) -> io::Result<(i32, String)> {
+    run_in_root_for(root, argv, env, uid, gid, groups, RUN_TIMEOUT_S)
+}
+
+/// [`run_in_root`] with a watchdog of `timeout_s` seconds. The command runs in its own process group and the watchdog kills the WHOLE group: a
+/// `timeout -s KILL N cmd` wrapper killed alone left `cmd` running as an orphan that kept the output pipe open, so the reader (and the driver of a
+/// long CTS class) never saw EOF (the "instrumentation stall", docs/ORACLE.md 8).
+pub fn run_in_root_for(root: &Path, argv: &[&str], env: &BTreeMap<String, String>, uid: u32, gid: u32, groups: &[u32], timeout_s: u32) -> io::Result<(i32, String)> {
     let mut cmd = Command::new(argv[0]);
     cmd.args(&argv[1..]).env_clear().envs(env).stdin(Stdio::null());
     let (r, w) = pipe()?;
@@ -511,6 +518,7 @@ pub fn run_in_root(root: &Path, argv: &[&str], env: &BTreeMap<String, String>, u
     // SAFETY: only async-signal-safe libc calls between fork and exec.
     unsafe {
         cmd.pre_exec(move || {
+            libc::setpgid(0, 0);
             enter_root(&root)?;
             if libc::setgroups(groups.len(), groups.as_ptr()) != 0 || libc::setgid(gid) != 0 || libc::setuid(uid) != 0 {
                 return Err(io::Error::last_os_error());
@@ -532,7 +540,7 @@ pub fn run_in_root(root: &Path, argv: &[&str], env: &BTreeMap<String, String>, u
     {
         let (d, t) = (done.clone(), timed_out.clone());
         std::thread::spawn(move || {
-            for _ in 0..(RUN_TIMEOUT_S * 10) {
+            for _ in 0..(timeout_s * 10) {
                 if d.load(std::sync::atomic::Ordering::SeqCst) {
                     return;
                 }
@@ -540,7 +548,10 @@ pub fn run_in_root(root: &Path, argv: &[&str], env: &BTreeMap<String, String>, u
             }
             t.store(true, std::sync::atomic::Ordering::SeqCst);
             // SAFETY: plain kill of our own child.
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+                libc::kill(pid, libc::SIGKILL);
+            }
         });
     }
     let mut out = String::new();
@@ -549,7 +560,7 @@ pub fn run_in_root(root: &Path, argv: &[&str], env: &BTreeMap<String, String>, u
     out.push_str(&String::from_utf8_lossy(&bytes));
     done.store(true, std::sync::atomic::Ordering::SeqCst);
     if timed_out.load(std::sync::atomic::Ordering::SeqCst) {
-        out.push_str(&format!("\n[rbinit: TIMEOUT after {RUN_TIMEOUT_S}s, killed {}]", argv[0]));
+        out.push_str(&format!("\n[rbinit: TIMEOUT after {timeout_s}s, killed {}]", argv[0]));
     }
     let st = wait_exit(pid, std::time::Duration::from_secs(10)).unwrap_or(-1);
     Ok((st, out))

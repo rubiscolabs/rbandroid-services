@@ -145,6 +145,35 @@ fn move_task_to_front_raises_focuses_and_resumes() {
 }
 
 #[test]
+fn moving_the_front_task_to_the_front_again_changes_nothing() {
+    // a desktop window raises its task on every pointer press: the second raise of the same task is not a focus change
+    let mut h = H::new();
+    let a = info("com.a", "A");
+    let b = info("com.b", "B");
+    h.shell_launch(&a);
+    let ta = h.newest();
+    let t1 = h.task_of(ta);
+    h.shell_launch(&b);
+    let tb = h.newest();
+    let t2 = h.task_of(tb);
+    h.clear();
+    assert!(h.tm.move_task_to_front(t2, 0));
+    h.pump();
+    assert!(h.seq().is_empty(), "already in front and focused: no effect at all, got {:?}", h.seq());
+    assert_eq!(h.tm.focused_task(), Some(t2));
+    assert_eq!(h.tm.top_resumed_activity(), Some(tb));
+    assert_eq!(h.st(tb), ActivityState::Resumed);
+    // a real change still happens, and the same call twice after it is again nothing
+    assert!(h.tm.move_task_to_front(t1, 0));
+    h.pump();
+    assert_eq!(h.tm.focused_task(), Some(t1));
+    h.clear();
+    assert!(h.tm.move_task_to_front(t1, 0));
+    h.pump();
+    assert!(h.seq().is_empty(), "{:?}", h.seq());
+}
+
+#[test]
 fn move_task_to_back_hides_the_task_and_focus_moves_on() {
     let mut h = H::new();
     let a = info("com.a", "A");

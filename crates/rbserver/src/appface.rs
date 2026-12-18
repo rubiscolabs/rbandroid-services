@@ -9,12 +9,11 @@ use rbmisc::binder::Reply;
 use crate::appface_data::*;
 // `audio` (IAudioService): its AIDL is not in the sparse checkout, so the table comes from the image's framework.jar
 // (tools/android/boot/gen_dexface.py).
-#[path = "audioface_data.rs"]
-mod audioface_data;
+use crate::audioface_data;
 use crate::facade::{Handler, TableFace};
 use crate::stub::TraceLog;
 
-fn face(service: &str, descriptor: &str, rows: &[MethodRow], log: &Arc<TraceLog>) -> TableFace {
+pub(crate) fn face(service: &str, descriptor: &str, rows: &[MethodRow], log: &Arc<TraceLog>) -> TableFace {
     let mut f = TableFace::new(service, descriptor, log.clone());
     for (i, (name, ret, oneway)) in rows.iter().enumerate() {
         let reply = if *oneway || *ret == "void" { Some(Reply::Void) } else { None };
@@ -121,6 +120,13 @@ fn no_device_admin(mut f: TableFace) -> TableFace {
     f
 }
 
+const GRAMMATICAL: &[MethodRow] = &[
+    ("setRequestedApplicationGrammaticalGender", "void", false),
+    ("setSystemWideGrammaticalGender", "void", false),
+    ("getSystemGrammaticalGender", "int", false),
+    ("peekSystemGrammaticalGenderByUserId", "int", false),
+];
+
 /// `content` (`IContentService`): the observer registry is real (`contentsvc`), the sync methods are neutral: arrays and lists empty.
 pub fn content_service(log: &Arc<TraceLog>) -> Arc<crate::contentsvc::ContentService> {
     let mut f = face("content", "android.content.IContentService", CONTENT, log);
@@ -136,7 +142,7 @@ pub fn content_service(log: &Arc<TraceLog>) -> Arc<crate::contentsvc::ContentSer
 }
 
 /// A face where every array result is an empty array and everything else the neutral value of its type.
-fn plain(service: &str, descriptor: &str, rows: &[MethodRow], log: &Arc<TraceLog>) -> TableFace {
+pub(crate) fn plain(service: &str, descriptor: &str, rows: &[MethodRow], log: &Arc<TraceLog>) -> TableFace {
     let mut f = face(service, descriptor, rows, log);
     for (name, ret, _) in rows {
         if ret.ends_with("[]") {
@@ -146,33 +152,28 @@ fn plain(service: &str, descriptor: &str, rows: &[MethodRow], log: &Arc<TraceLog
     f
 }
 
-/// `audio` (`IAudioService`): a device with one speaker and nobody playing. Every app that handles a click calls it
-/// (`View.playSoundEffect` -> `areNavigationRepeatSoundEffectsEnabled`; the catch-all answered UnsupportedOperationException and killed the
-/// app on its first tap, found by stage 8). Neutral values, except the ones where "0" would be a wrong answer: volumes, ringer mode, focus.
-fn audio_service(log: &Arc<TraceLog>) -> TableFace {
-    plain("audio", "android.media.IAudioService", audioface_data::AUDIO, log)
-        .handle("getStreamMaxVolume", ret_int(15))
-        .handle("getStreamVolume", ret_int(7))
-        .handle("getLastAudibleStreamVolume", ret_int(7))
-        .handle("getRingerModeExternal", ret_int(2))
-        .handle("getRingerModeInternal", ret_int(2))
-        .handle("getUiSoundsStreamType", ret_int(1))
-        .handle("isValidRingerMode", ret_bool(true))
-        .handle("requestAudioFocus", ret_int(1))
-        .handle("abandonAudioFocus", ret_int(1))
-        .handle("areNavigationRepeatSoundEffectsEnabled", ret_bool(false))
-        .handle("isHomeSoundEffectEnabled", ret_bool(false))
+/// `plain` for the other faces of this crate (`audioface`).
+pub(crate) fn plain_face(service: &str, descriptor: &str, rows: &[MethodRow], log: &Arc<TraceLog>) -> TableFace {
+    plain(service, descriptor, rows, log)
 }
 
-pub fn build(log: &Arc<TraceLog>, root: &std::path::Path, display: (i32, i32)) -> Vec<TableFace> {
+pub(crate) fn ret_bool_h(v: bool) -> Handler {
+    ret_bool(v)
+}
+
+pub fn build(log: &Arc<TraceLog>, root: &std::path::Path, display: (i32, i32), input: Option<Arc<crate::inputglue::InputGlue>>) -> Vec<TableFace> {
     let devices = Arc::new(crate::inputface::InputDevices::new(root, display));
     let mut v = vec![
-        plain("account", "android.accounts.IAccountManager", ACCOUNT, log),
-        plain("location", "android.location.ILocationManager", LOCATION, log),
+        // the real account manager and location manager (docs/GOOGLE.md section 4)
+        crate::accountface::build(log, crate::accountface::global()),
+        crate::locationface::build(log, crate::locationface::global()),
         // one profile (user 0): nobody to cross to
         plain("crossprofileapps", "android.content.pm.ICrossProfileApps", CROSSPROFILE, log).handle("getTargetUserProfiles", empty_list()),
         plain("overlay", "android.content.om.IOverlayManager", OVERLAY, log).handle("getOverlayInfosForTarget", empty_list()),
         plain("voiceinteraction", "com.android.internal.app.IVoiceInteractionManagerService", VOICEINTERACTION, log),
+        // IGrammaticalInflectionManager (codes 1..4 from framework.jar): `Settings.System.getConfiguration` -> peekSystemGrammaticalGenderByUserId died with
+        // UnsupportedOperationException (oracle probe settings.system.get_configuration); GRAMMATICAL_GENDER_NOT_SPECIFIED = 0
+        plain("grammatical_inflection", "android.app.IGrammaticalInflectionManager", GRAMMATICAL, log),
         // the roster maps `performance_hint` to IBatteryStats by mistake: the interface is IHintManager
         plain("performance_hint", "android.os.IHintManager", HINT, log),
         // StorageManagerService + StorageStatsService of the internal volumes (storageface.rs; the table needs the AIDL's explicit ids)
@@ -181,7 +182,7 @@ pub fn build(log: &Arc<TraceLog>, root: &std::path::Path, display: (i32, i32)) -
         // no USB controller: no devices, no accessory, no ports, every query neutral (Settings' battery card asks `getPortStatus`...)
         plain("usb", "android.hardware.usb.IUsbManager", USB, log),
         // IMS answers the `persist.input.velocitytracker.strategy` property: unset reads "" (VelocityTracker then takes its default)
-        crate::inputface::serve(plain("input", "android.hardware.input.IInputManager", INPUT, log).handle("getVelocityTrackerStrategy", ret_string("")), devices),
+        crate::inputface::serve(plain("input", "android.hardware.input.IInputManager", INPUT, log).handle("getVelocityTrackerStrategy", ret_string("")), devices, input),
         plain("telephony.registry", "com.android.internal.telephony.ITelephonyRegistry", TELEPHONY_REGISTRY, log),
         plain("restrictions", "android.content.IRestrictionsManager", RESTRICTIONS, log).handle("getApplicationRestrictions", empty_bundle()),
         // no advanced protection: off, no features
@@ -192,30 +193,18 @@ pub fn build(log: &Arc<TraceLog>, root: &std::path::Path, display: (i32, i32)) -
         // dropbox: nobody collects crash/ANR reports here, so every tag is disabled (apps then skip the upload)
         plain("dropbox", "com.android.internal.os.IDropBoxManagerService", DROPBOX, log)
             .handle("isTagEnabled", ret_bool(false)),
-        audio_service(log),
-        // WebView update service of a device with NO WebView provider installed (the image's WebViewGoogle is a stub): `WebViewFactory`
-        // gets `STATUS_FAILED_LISTING_WEBVIEW_PACKAGES` and throws its own MissingWebViewPackageException, which apps handle, instead of
-        // an NPE on a missing service (Markor's Application.onCreate)
-        plain("webviewupdate", "android.webkit.IWebViewUpdateService", WEBVIEWUPDATE, log)
-            .handle("waitForAndGetProvider", Box::new(|_d, r| {
-                r.write_no_exception();
-                r.write_i32(1); // WebViewProviderResponse: typed object
-                r.write_i32(0); // packageInfo: null
-                r.write_i32(4); // WebViewFactory.LIBLOAD_FAILED_LISTING_WEBVIEW_PACKAGES
-                Ok(())
-            }))
-            .handle("getValidWebViewPackages", empty_array())
-            .handle("getAllWebViewPackages", empty_array())
-            .handle("getCurrentWebViewPackage", null_object())
-            .handle("getDefaultWebViewPackage", null_object())
-            .handle("getCurrentWebViewPackageName", null_string()),
+        // `audio`: the real AudioService (audioface.rs): volumes, focus, ringer mode, host volume sync
+        crate::audioface::build(log),
+        // `webviewupdate` is served by `webviewglue` (the real WebViewUpdateService), registered by the composition root
         // biometrics: `AuthService` + `BiometricService` of a device with no sensor and no secure lock screen (authface.rs); the modality
         // services behind it have no sensors either (`FingerprintManager`/`FaceManager` are only handed out with the system feature anyway)
         crate::authface::build(log),
-        plain("fingerprint", "android.hardware.fingerprint.IFingerprintService", FINGERPRINT, log),
-        plain("face", "android.hardware.face.IFaceService", FACE, log),
+        crate::authface::build_modality("fingerprint", "android.hardware.fingerprint.IFingerprintService", FINGERPRINT, rbshell_api::biometrics::BioModality::Fingerprint, log),
+        crate::authface::build_modality("face", "android.hardware.face.IFaceService", FACE, rbshell_api::biometrics::BioModality::Face, log),
         // NsdManager (mDNS service discovery, `getSystemService(NSD_SERVICE)`): KDE Connect's BackgroundService dies without it
         crate::nsdface::build(log),
+        // ContextHubService of a device with no context hub HAL: Play services' persistent process dies in `ContextHubManager.<init>` without it
+        crate::contexthubface::build(log),
         // MediaSessionService: `MediaSession` (NewPipe's PlayerService, every player) needs `createSession`
         crate::mediaface::build(log),
         // keyguard-less device: nothing is locked, no trust agents (`IsDeviceSecure` answered `UnsupportedOperationException` to GMS's persistent process)
@@ -235,9 +224,9 @@ pub fn build(log: &Arc<TraceLog>, root: &std::path::Path, display: (i32, i32)) -
             .handle("isChangeEnabledByPackageName", ret_bool(true))
             .handle("isChangeEnabledByUid", ret_bool(true)),
     ];
-    v.extend(vec![face("vibrator_manager", "android.os.IVibratorManagerService", VIBRATOR_MANAGER, log)
-        .handle("getVibratorIds", empty_array())
-        .handle("registerVibratorStateListener", ret_bool(true))
-        .handle("unregisterVibratorStateListener", ret_bool(true))]);
+    // `vibrator_manager`: the real vibrator service over rbhaptics (vibface.rs; no motor on the machine = no vibrators)
+    v.push(crate::vibface::build(log));
+    // `media.camera`: a device without cameras (camface.rs, docs/CAMERA.md section 0)
+    v.push(crate::camface::build(log));
     v
 }

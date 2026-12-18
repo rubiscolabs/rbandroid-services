@@ -81,6 +81,24 @@ fn legacy_targets_and_privileged_callers_see_everything() {
 }
 
 #[test]
+fn an_isolated_process_is_judged_as_its_owner_app() {
+    // the WebView renderer (uid 99xxx) asks for the provider package: it sees what the app it belongs to sees (`mIsolatedOwners`)
+    let mut w = World::new();
+    let owner = w.app(base("com.t.owner").queries_package("com.t.target"));
+    let plain = w.app(base("com.t.plain"));
+    let iso = Caller::new(99001);
+    assert!(!w.sees(iso, "com.t.target"), "an unregistered isolated uid sees nothing");
+    w.e.pm.add_isolated_uid(99001, owner.uid);
+    assert!(w.sees(iso, "com.t.target"), "the owner declares <queries> for it");
+    assert!(w.sees(iso, "com.t.owner"), "and it is its owner's own package");
+    assert!(!w.sees(iso, "com.t.plain"));
+    w.e.pm.add_isolated_uid(99001, plain.uid);
+    assert!(!w.sees(iso, "com.t.target"), "the uid was reused by another app");
+    w.e.pm.remove_isolated_uid(99001);
+    assert!(!w.sees(iso, "com.t.plain"));
+}
+
+#[test]
 fn queries_package() {
     let mut w = World::new();
     let c = w.app(base("com.t.caller").queries_package("com.t.target"));

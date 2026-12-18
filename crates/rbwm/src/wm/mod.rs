@@ -59,6 +59,22 @@ pub(crate) struct Session {
     pub windows: Vec<WindowId>,
 }
 
+/// `RB_WM_CLOSING_HOLD=0` turns the hold of a replaced activity's windows off (the behaviour before it existed: for before / after
+/// comparisons of the see-through window, docs/core/rbwm.md "Closing activities").
+pub(crate) fn closing_hold_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RB_WM_CLOSING_HOLD").is_none_or(|v| v != "0"))
+}
+
+/// `RB_WM_TRACE=1`: why a window's layer was shown / hidden / destroyed (see-through window analysis, docs/core/rbwm.md "Closing activities").
+pub(crate) fn wm_trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RB_WM_TRACE").is_some_and(|v| v != "0"))
+}
+
+/// `WindowManagerService.H.APP_TRANSITION_TIMEOUT_MS`
+pub const CLOSING_TIMEOUT_MS: i64 = 5000;
+
 #[derive(Debug)]
 #[allow(dead_code)] // package/uid are kept for the adapter's dumps and future policy
 pub(crate) struct ActivityData {
@@ -68,8 +84,15 @@ pub(crate) struct ActivityData {
     pub legacy_config_insets: bool,
     pub starting_expected: bool,
     pub has_starting: bool,
+    /// A starting window (splash screen, `add_starting_window`) is up for this activity.
+    pub splash: bool,
     /// `ActivityRecord.isVisibleRequested()` (what rbtask tells us).
     pub visible_requested: bool,
+    /// `ActivityRecord.mVisible` lagging `mVisibleRequested` on the way out: the activity was told to hide but its windows stay
+    /// shown (layer visible, client still told "visible") until the activity that replaces it has drawn (`AppTransition` closing
+    /// apps: the transition starts when the opening windows are drawn). Without this the old window vanished the moment the new
+    /// activity was resumed, and the desktop showed through the window until the new one's first frame.
+    pub closing: bool,
     pub requested_orientation: i32,
     pub drawn_reported: bool,
     pub order: u64,
@@ -135,6 +158,9 @@ pub(crate) struct Window {
     pub layer_shown: bool,
     /// The window reached `HAS_DRAWN` for the current surface (layer may be shown).
     pub shown_once: bool,
+    /// The client hid the window (`relayout` INVISIBLE / GONE: the stopped activity) while its activity's hide is held for the replacement
+    /// (`ActivityData::closing`): the layer stays shown (`WindowState.mAnimatingExit`) and is destroyed when the hold ends.
+    pub exiting: bool,
     pub last_geometry: Option<(crate::geom::Point, (i32, i32), Rect)>,
     pub last_alpha: f32,
 
@@ -252,6 +278,33 @@ pub struct WindowManager {
     pub(crate) ime_restore: BTreeSet<WindowId>,
     pub(crate) top_focused_display: DisplayId,
     pub(crate) pending_ime_tracker: Option<u64>,
+    /// The shell's safe area (`set_shell_insets`): keeps the default display's bars, cutout, corners and gesture strips
+    /// equal to it through every size and rotation change.
+    pub(crate) shell_insets: Option<crate::shell_insets::ShellInsetsSpec>,
+    /// quarter turns of the phone for windows that carry their own safe area (`set_shell_rotation`), and whether the display is a room of such windows
+    pub(crate) shell_rotation: i32,
+    pub(crate) shell_room: bool,
+    /// Starting windows whose activity just drew: removed at the end of `commit_drawing`, after the effects that show the real window.
+    pub(crate) starting_drawn: Vec<TokenId>,
+    /// Layers of windows an activity removed while it stayed visible (a relaunch: `recreate()`, a configuration change, the resize of a
+    /// desktop window): the old window's last frame stays on screen until the activity's new window has drawn
+    /// (`WindowState.mWillReplaceWindow`), then the layer goes in the commit after the new one is shown.
+    pub(crate) lingering: Vec<Lingering>,
+    /// The activity token whose windows are being removed because the activity itself is going away (nothing replaces them).
+    pub(crate) token_removing: Option<TokenId>,
+    /// windows of an activity whose held hide was just committed: the ones the client had hidden meanwhile (`Window::exiting`) lose their surface
+    pub(crate) exit_pending: Vec<WindowId>,
+    /// the client itself removes its window (`IWindowSession.remove`): a relaunch does; the death of its process does not (nothing
+    /// is going to replace the window then)
+    pub(crate) client_removes: bool,
+}
+
+/// A window layer kept after its window was removed, see [`WindowManager::lingering`].
+#[derive(Debug, Clone)]
+pub(crate) struct Lingering {
+    pub token: TokenId,
+    pub layer: LayerId,
+    pub window: WindowId,
 }
 
 impl WindowManager {
@@ -278,6 +331,14 @@ impl WindowManager {
             ime_restore: BTreeSet::new(),
             top_focused_display: 0,
             pending_ime_tracker: None,
+            shell_insets: None,
+            shell_rotation: 0,
+            shell_room: false,
+            starting_drawn: Vec::new(),
+            lingering: Vec::new(),
+            token_removing: None,
+            exit_pending: Vec::new(),
+            client_removes: false,
         };
         wm.displays.insert(0, DisplayContent::new(0));
         wm.place();

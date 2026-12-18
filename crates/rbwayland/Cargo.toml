@@ -8,3 +8,5 @@ publish.workspace = true
 [dependencies]
 libc.workspace = true
 rbsf = { path = "../rbsf" }
+# title text of the client-side decorations (CPU glyph rasteriser, pure Rust)
+ab_glyph = "0.2"

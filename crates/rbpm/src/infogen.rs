@@ -258,7 +258,10 @@ impl PackageManager {
             ..Default::default()
         };
         // native library dir: <code>/lib/<isa> for the primary ABI
-        if let Some(abi) = &ps.primary_cpu_abi {
+        // (`PackageAbiHelper.deriveNativeLibraryPaths`: also for a package without native code, the directory is named after the preferred ABI of the
+        // device: `LoadedApk.makePaths` of an instrumentation reads `nativeLibraryDir.equals` unguarded; oracle workflow 4, App/Display/Notification CTS modules)
+        let abi = ps.primary_cpu_abi.clone().or_else(|| self.cfg.cpu_abis.first().cloned());
+        if let Some(abi) = &abi {
             ai.native_library_dir = Some(format!("{}/lib/{}", ps.code_path, isa_for_abi(abi)));
         }
         // flags
@@ -358,6 +361,7 @@ impl PackageManager {
             banner: c.banner,
             description_res: c.description_res,
             permission: c.permission.clone().or_else(|| None),
+            attribution_tags: c.attribution_tags.as_ref().map(|s| s.split('|').map(String::from).collect()),
             meta_data: if flags & GET_META_DATA != 0 && !c.meta_data.is_empty() { Some(c.meta_data.clone()) } else { None },
         }
     }
@@ -439,7 +443,16 @@ impl PackageManager {
         if !check_use_installed_or_hidden(ps, &state, flags) {
             return None;
         }
+        let ai = self.generate_application_info(ps, pkg, 0, user_id);
         Some(InstrumentationInfo {
+            public_source_dir: ai.as_ref().map(|a| a.public_source_dir.clone()).unwrap_or_default(),
+            split_names: ai.as_ref().map(|a| a.split_names.clone()).unwrap_or_default(),
+            split_source_dirs: ai.as_ref().map(|a| a.split_source_dirs.clone()).unwrap_or_default(),
+            device_protected_data_dir: ai.as_ref().and_then(|a| a.device_protected_data_dir.clone()),
+            credential_protected_data_dir: ai.as_ref().and_then(|a| a.credential_protected_data_dir.clone()),
+            primary_cpu_abi: ai.as_ref().and_then(|a| a.primary_cpu_abi.clone()),
+            secondary_cpu_abi: ai.as_ref().and_then(|a| a.secondary_cpu_abi.clone()),
+            native_library_dir: ai.as_ref().and_then(|a| a.native_library_dir.clone()),
             name: i.name.clone(),
             package_name: pkg.package_name.clone(),
             target_package: i.target_package.clone(),
@@ -570,11 +583,19 @@ impl PackageManager {
                 );
             }
         }
+        // Rubisco (docs/GOOGLE.md 3): an allowlisted microG package is reported with the certificate Google's client libraries expect
+        let reported = self.reported_signing(ps, &pkg);
+        if let Some(v) = crate::policy::effective_version(&self.cfg.signature_spoof, &ps.name, &pkg.signing, ps.is_privileged() && ps.is_system(), |p| pkg.requests_permission(p), pkg.version_code) {
+            info.version_code = v;
+            if let Some(a) = info.application_info.as_mut() {
+                a.version_code = v;
+            }
+        }
         if flags & GET_SIGNATURES != 0 {
-            info.signatures = self.deprecated_signatures(&pkg.signing);
+            info.signatures = self.deprecated_signatures(reported.as_ref().unwrap_or(&pkg.signing));
         }
         if flags & GET_SIGNING_CERTIFICATES != 0 && !pkg.signing.is_unknown() {
-            info.signing_info = Some(pkg.signing.clone());
+            info.signing_info = Some(reported.unwrap_or_else(|| pkg.signing.clone()));
         }
         if flags & GET_ACTIVITIES != 0 && !pkg.activities.is_empty() {
             let v: Vec<ActivityInfo> = pkg
@@ -598,6 +619,11 @@ impl PackageManager {
             info.instrumentation = Some(self.instrumentation_infos(ps, &pkg, flags, user_id));
         }
         Some(info)
+    }
+
+    /// The spoofed signing details of `ps` when a [`crate::policy::SpoofRule`] applies (restricted signature spoofing), else `None`.
+    pub(crate) fn reported_signing(&self, ps: &PackageSetting, pkg: &ParsedPackage) -> Option<crate::signing::SigningDetails> {
+        crate::policy::effective_signing(&self.cfg.signature_spoof, &ps.name, &pkg.signing, ps.is_privileged() && ps.is_system(), |p| pkg.requests_permission(p))
     }
 
     /// `getDeprecatedSignatures`: with a lineage only the oldest cert is reported.

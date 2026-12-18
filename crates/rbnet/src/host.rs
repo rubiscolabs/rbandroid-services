@@ -228,4 +228,9 @@ pub enum Effect {
     StartAlwaysOnVpnService { package: String, user_id: i32 },
     /// The status key icon / "VPN is active" panel (the shell shows it).
     VpnStatusChanged { package: Option<String>, connected: bool },
+    /// Somebody asked for `VpnScope::System` for this VPN and is not the user: the shell must ask "`package` wants to route your
+    /// whole device". The answer is `ConnectivityService::vpn_scope_consent_result`.
+    RequestVpnScopeConsent { package: String, user_id: i32 },
+    /// The running VPN's scope changed (the Linux side installs or removes the host routes).
+    VpnScopeChanged { package: String, user_id: i32, scope: crate::vpn::VpnScope },
 }

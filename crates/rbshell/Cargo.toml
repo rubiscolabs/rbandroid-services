@@ -17,6 +17,7 @@ rbbinder = { path = "../rbbinder" }
 rbabi-intent = { path = "../rbabi-intent" }
 rbabi-notif = { path = "../rbabi-notif" }
 rbapk = { path = "../rbapk" }
+rbfiles = { path = "../rbfiles" }
 rbinput = { path = "../rbinput" }
 rbwm = { path = "../rbwm" }
 rbime = { path = "../rbime" }
@@ -25,15 +26,19 @@ rbpm = { path = "../rbpm" }
 rbperm = { path = "../rbperm" }
 rbtask = { path = "../rbtask" }
 rbsvc-ime = { path = "../rbsvc-ime" }
+rbautofill = { path = "../rbautofill" }
+rbsvc-autofill = { path = "../rbsvc-autofill" }
 rbsvc-task = { path = "../rbsvc-task" }
 rbsvc-notify = { path = "../rbsvc-notify" }
 rbsvc-pm = { path = "../rbsvc-pm" }
 rbsvc-perm = { path = "../rbsvc-perm" }
 rbsvc-net = { path = "../rbsvc-net" }
 flate2 = "1"
+image-webp = { version = "0.2", default-features = false }
 
 [dev-dependencies]
 rbnet = { path = "../rbnet" }
+rbvpn = { path = "../rbvpn" }
 
 [[bin]]
 name = "rbam"

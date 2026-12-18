@@ -325,7 +325,7 @@ impl Core {
     pub(crate) fn window_binder_died(&self, window: WindowId) {
         let session = lock(&self.reg).windows.get(&window).map(|w| w.session);
         if let Some(s) = session {
-            self.mutate(|wm| wm.remove_window(s, window));
+            self.mutate(|wm| wm.remove_dead_window(s, window));
         }
     }
 
@@ -412,6 +412,7 @@ impl Core {
             }
             Effect::SetLayerVisible { layer, visible, .. } => surfaces.set_layer_visible(layer, visible),
             Effect::SetLayerAlpha { layer, alpha, .. } => surfaces.set_layer_alpha(layer, alpha),
+            Effect::ReparentLayer { layer, parent, .. } => surfaces.reparent_layer(layer, parent),
             Effect::SetLayerOrder { parent, order } => surfaces.set_layer_order(parent, &order),
             Effect::ImeLayerAnchor { display, layer, above_task } => {
                 surfaces.set_ime_layer_anchor(display, layer, above_task);
@@ -464,6 +465,30 @@ impl Core {
                     });
                 }
             }
+            Effect::ScheduleClosingTimeout { token, delay_ms } => {
+                if self.deps.auto_toast_timeout {
+                    let me = self.me.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms.max(0) as u64));
+                        if let Some(c) = me.upgrade() {
+                            c.mutate(|wm| wm.closing_timeout(token));
+                            c.flush();
+                        }
+                    });
+                }
+            }
+            Effect::ScheduleStartingTimeout { token, delay_ms } => {
+                if self.deps.auto_toast_timeout {
+                    let me = self.me.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms.max(0) as u64));
+                        if let Some(c) = me.upgrade() {
+                            c.mutate(|wm| wm.starting_window_timeout(token));
+                            c.flush();
+                        }
+                    });
+                }
+            }
             Effect::RotationChanged { watcher, rotation, .. } => {
                 let b = lock(&self.reg).rotation_watchers.get(&watcher).map(|(b, _)| b.clone());
                 if let Some(b) = b {
@@ -489,7 +514,10 @@ impl Core {
             | Effect::ImeTargetChanged { .. }
             | Effect::SyncFinished { .. }
             | Effect::StartMovingTask { .. }
-            | Effect::FinishMovingTask { .. } => self.deps.shell.on_effect(&e),
+            | Effect::FinishMovingTask { .. }
+            | Effect::StartingWindowAdded { .. }
+            | Effect::StartingWindowTransferred { .. }
+            | Effect::StartingWindowRemoved { .. } => self.deps.shell.on_effect(&e),
 
             // ----- IWindow callbacks (all oneway) -----
             Effect::ResizedCallback { window, frames, config, insets, report_draw, force_layout, display_id, sync_with_buffers, drag_resizing, sync_seq_id } => {

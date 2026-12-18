@@ -474,6 +474,32 @@ fn a_display_density_and_size_change_is_one_consistent_configuration_change_per_
 }
 
 #[test]
+fn a_phone_turning_is_one_configuration_change_for_the_fullscreen_tasks() {
+    // the shell rotates the picture: the display is 2340 x 1080 now, the fullscreen task follows (`set_display_follow`), once; a no-op repeats nothing
+    let env = Env::new();
+    let bits = (rbtask::config_bits::SCREEN_SIZE | rbtask::config_bits::SMALLEST_SCREEN_SIZE | rbtask::config_bits::ORIENTATION | rbtask::config_bits::SCREEN_LAYOUT) as i32;
+    env.resolver.add_activity(ActivityInfoBuilder::new("com.example", "com.example.A", 10100).config_changes(bits).build());
+    let app = FakeApp::new(500, 10100, "com.example");
+    env.svc.set_display_layout(1080, 2340, 420, &[]);
+    env.boot(&app, "com.example.A");
+    env.autorespond(&app);
+    let cfg = env.svc.task_config(Some(1));
+    assert_eq!((cfg.screen_width_dp, cfg.screen_height_dp, cfg.orientation), (411, 891, rbabi_app::ORIENTATION_PORTRAIT));
+    env.svc.set_display_follow(2340, 1080, 420);
+    let seq = env.autorespond(&app);
+    assert_eq!(seq.iter().filter(|s| s.starts_with("ConfigChange(A)") || s.starts_with("Relaunch(A)")).count(), 1, "{seq:?}");
+    let cfg = env.svc.task_config(Some(1));
+    assert_eq!((cfg.screen_width_dp, cfg.screen_height_dp, cfg.orientation), (891, 411, rbabi_app::ORIENTATION_LANDSCAPE));
+    assert_eq!((cfg.window_configuration.bounds.right, cfg.window_configuration.bounds.bottom), (2340, 1080));
+    env.svc.set_display_follow(2340, 1080, 420);
+    assert!(env.autorespond(&app).iter().all(|s| !s.starts_with("ConfigChange") && !s.starts_with("Relaunch")));
+    // and back
+    env.svc.set_display_follow(1080, 2340, 420);
+    env.autorespond(&app);
+    assert_eq!(env.svc.task_config(Some(1)).orientation, rbabi_app::ORIENTATION_PORTRAIT);
+}
+
+#[test]
 fn update_configuration_applies_locale_and_night_mode_to_every_task() {
     let env = Env::new();
     env.add("com.example", "com.example.A", 10100);

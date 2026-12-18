@@ -3,8 +3,13 @@
 //!
 //! ```text
 //! rbnative --name N --dir RUNDIR --rootfs android/rootfs [--timeout S] [--gpu] [--net none|pasta] [--data-dir D] [--out-dir D]
-//!          [--keep-run] [--idmap android|compact] [--add HOST:GUEST[:rw]]... [--env K=V]... [--check] -- PROGRAM ARGS...
+//!          [--keep-run] [--idmap android|compact] [--add HOST:GUEST[:rw][:own=UID]]... [--bridge-socket REAL:GUEST[:dbus|raw][:uid=N]]...
+//!          [--env K=V]... [--check] -- PROGRAM ARGS...
 //! ```
+//!
+//! `--add HOST:GUEST:own=UID` makes the bind-mounted file or directory owned by the sandbox's UID (Android's `system` is 1000), which is what a
+//! service inside needs to write into a directory of the user's. `--bridge-socket REAL:GUEST` is the host-side relay of [`rbinit::bridge`]: a
+//! socket of the user's session (the session bus, PulseAudio) as a socket at GUEST that only the sandbox's root and UID can use.
 //!
 //! What it builds (all with unprivileged namespaces, nothing outside `RUNDIR` is written):
 //!
@@ -35,6 +40,17 @@ struct Add {
     host: PathBuf,
     guest: PathBuf,
     rw: bool,
+    /// Owned by this uid (and gid) of the sandbox after the bind (`:own=UID`).
+    own: Option<u32>,
+}
+
+/// `--bridge-socket REAL:GUEST[:dbus|raw][:uid=N]`
+#[derive(Clone, Debug)]
+struct BridgeOpt {
+    real: PathBuf,
+    guest: PathBuf,
+    kind: rbinit::bridge::Kind,
+    uid: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -44,6 +60,8 @@ struct Opts {
     rootfs: PathBuf,
     timeout: u64,
     gpu: bool,
+    /// `--v4l2-dec`: bind the host's V4L2 video decoder (Venus) into the guest as /dev/video-decoder (hardware video decode, docs/HWDEC.md).
+    v4l2_dec: bool,
     net: String,
     data_dir: Option<PathBuf>,
     data_template: Option<PathBuf>,
@@ -51,10 +69,13 @@ struct Opts {
     keep_run: bool,
     idmap: String,
     adds: Vec<Add>,
+    bridges: Vec<BridgeOpt>,
     env: Vec<(String, String)>,
     prog: Vec<String>,
     check: bool,
     clean: bool,
+    /// `--run`: PROGRAM as root of a user namespace with the sandbox's id map, no other namespace (the data migration: chown to subuids).
+    run: bool,
     verbose: bool,
     /// `--wayland PATH`: a Wayland compositor socket on the HOST. Connected here (as you) and the connected fd handed to the program as
     /// `RB_WAYLAND_FD` (the sandbox's uid 1000 could not connect to your 0755 socket itself, and the path is not visible inside).
@@ -78,6 +99,7 @@ fn parse() -> Opts {
             "--rootfs" => o.rootfs = val(&a).into(),
             "--timeout" => o.timeout = val(&a).parse().unwrap_or_else(|_| die("bad --timeout")),
             "--gpu" => o.gpu = true,
+            "--v4l2-dec" => o.v4l2_dec = true,
             "--net" => o.net = val(&a),
             "--data-dir" => o.data_dir = Some(val(&a).into()),
             "--data-template" => o.data_template = Some(val(&a).into()),
@@ -87,6 +109,7 @@ fn parse() -> Opts {
             "--idmap" => o.idmap = val(&a),
             "--check" => o.check = true,
             "--clean" => o.clean = true,
+            "--run" => o.run = true,
             "-v" | "--verbose" => o.verbose = true,
             "--env" => {
                 let kv = val(&a);
@@ -94,13 +117,35 @@ fn parse() -> Opts {
                 o.env.push((k.into(), v.into()));
             }
             "--add" => {
-                let s = val(&a);
-                let (s, rw) = match s.strip_suffix(":rw") {
-                    Some(x) => (x.to_string(), true),
-                    None => (s, false),
-                };
-                let (h, g) = s.split_once(':').map_or((s.clone(), s.clone()), |(h, g)| (h.to_string(), g.to_string()));
-                o.adds.push(Add { host: abs(Path::new(&h)), guest: g.into(), rw });
+                let spec = val(&a);
+                let mut it2 = spec.split(':');
+                let h = it2.next().unwrap_or_default().to_string();
+                let g = it2.next().map(String::from).unwrap_or_else(|| h.clone());
+                let (mut rw, mut own) = (false, None);
+                for f in it2 {
+                    match f {
+                        "rw" => rw = true,
+                        _ if f.starts_with("own=") => own = Some(f[4..].parse().unwrap_or_else(|_| die("bad --add own=UID"))),
+                        _ => die(&format!("--add {spec}: unknown option {f:?}")),
+                    }
+                }
+                o.adds.push(Add { host: abs(Path::new(&h)), guest: g.into(), rw, own });
+            }
+            "--bridge-socket" => {
+                let spec = val(&a);
+                let mut it2 = spec.split(':');
+                let real = it2.next().unwrap_or_default().to_string();
+                let guest = it2.next().map(String::from).unwrap_or_else(|| die("--bridge-socket REAL:GUEST[:dbus|raw][:uid=N]"));
+                let (mut kind, mut uid) = (rbinit::bridge::Kind::Raw, None);
+                for f in it2 {
+                    match f {
+                        "dbus" => kind = rbinit::bridge::Kind::Dbus,
+                        "raw" => kind = rbinit::bridge::Kind::Raw,
+                        _ if f.starts_with("uid=") => uid = Some(f[4..].parse().unwrap_or_else(|_| die("bad --bridge-socket uid=N"))),
+                        _ => die(&format!("--bridge-socket {spec}: unknown option {f:?}")),
+                    }
+                }
+                o.bridges.push(BridgeOpt { real: abs(Path::new(&real)), guest: guest.into(), kind, uid });
             }
             "--" => {
                 o.prog = it.by_ref().collect();
@@ -112,16 +157,18 @@ fn parse() -> Opts {
     if o.name.is_empty() {
         o.name = format!("p{}", std::process::id());
     }
-    if o.dir.as_os_str().is_empty() {
+    if o.dir.as_os_str().is_empty() && !o.run {
         die("--dir is required");
     }
-    if o.rootfs.as_os_str().is_empty() && !o.clean {
+    if o.rootfs.as_os_str().is_empty() && !o.clean && !o.run {
         die("--rootfs is required");
     }
     if o.prog.is_empty() && !o.check && !o.clean {
         die("no program (after --)");
     }
-    o.dir = abs(&o.dir);
+    if !o.dir.as_os_str().is_empty() {
+        o.dir = abs(&o.dir);
+    }
     if !o.rootfs.as_os_str().is_empty() {
         o.rootfs = abs(&o.rootfs);
     }
@@ -231,6 +278,22 @@ fn inside_ranges(kind: &str, avail: u32) -> Vec<(u32, u32)> {
     r
 }
 
+/// The host uid of the sandbox's `inside` uid under the map [`run_idmap`] writes (inside root = the caller; the ranges follow in `sub` order).
+fn host_of_inside(ranges: &[(u32, u32)], sub_start: u32, inside: u32) -> Option<u32> {
+    if inside == 0 {
+        // SAFETY: getuid has no preconditions.
+        return Some(unsafe { libc::getuid() });
+    }
+    let mut out = sub_start;
+    for (start, n) in ranges {
+        if inside >= *start && inside < start + n {
+            return Some(out + (inside - start));
+        }
+        out += n;
+    }
+    None
+}
+
 fn run_idmap(tool: &str, pid: i32, own: u32, sub: (u32, u32), ranges: &[(u32, u32)]) -> io::Result<()> {
     let mut a: Vec<String> = vec![pid.to_string(), "0".into(), own.to_string(), "1".into()];
     let mut out = sub.0;
@@ -280,6 +343,9 @@ fn main() {
     }
     if o.clean {
         std::process::exit(clean(&o));
+    }
+    if o.run {
+        std::process::exit(run_in_userns(&o));
     }
     std::process::exit(supervise(&o));
 }
@@ -348,6 +414,35 @@ fn clean(o: &Opts) -> i32 {
     reap_exit(pid)
 }
 
+/// `--run -- PROGRAM ARGS`: the program as root of a fresh user namespace with the sandbox's id map (inside 0 = you, 1.. = your subuids), stdin /
+/// stdout / stderr inherited. How the files of the sandbox's uids are written (or deleted) from outside, without a mount namespace.
+fn run_in_userns(o: &Opts) -> i32 {
+    let (Ok(su), Ok(sg)) = (subrange("/etc/subuid"), subrange("/etc/subgid")) else { die("no subuid/subgid range") };
+    let (ur, gr) = (inside_ranges(&o.idmap, su.1), inside_ranges(&o.idmap, sg.1));
+    let (c2p_r, c2p_w) = pipe();
+    let (p2c_r, p2c_w) = pipe();
+    // SAFETY: single-threaded fork.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        if sys::unshare(libc::CLONE_NEWUSER).is_err() {
+            std::process::exit(125);
+        }
+        write_fd(&c2p_w, b"U");
+        read_fd(&p2c_r, 1);
+        let (prog, args) = o.prog.split_first().unwrap_or_else(|| die("no program (after --)"));
+        let e = Command::new(prog).args(args).exec();
+        eprintln!("rbnative: cannot exec {prog}: {e}");
+        std::process::exit(127);
+    }
+    read_fd(&c2p_r, 1);
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    if let Err(e) = run_idmap("/usr/bin/newuidmap", pid, uid, su, &ur).and_then(|_| run_idmap("/usr/bin/newgidmap", pid, gid, sg, &gr)) {
+        die(&format!("{e}"));
+    }
+    write_fd(&p2c_w, b"M");
+    reap_exit(pid)
+}
+
 fn supervise(o: &Opts) -> i32 {
     let t0 = Instant::now();
     let (sub_u, sub_g) = match (subrange("/etc/subuid"), subrange("/etc/subgid")) {
@@ -358,6 +453,24 @@ fn supervise(o: &Opts) -> i32 {
     if let Err(e) = fs::create_dir_all(&o.dir) {
         die(&format!("cannot create {}: {e}", o.dir.display()));
     }
+    // --bridge-socket: one listening socket per bridge in the run directory, bind-mounted into the sandbox like an --add file; the relay
+    // thread (started once the sandbox exists) connects to the real socket as the user
+    let mut with_bridges = o.clone();
+    let mut bridges: Vec<rbinit::bridge::Bridge> = vec![];
+    // SAFETY: getuid has no preconditions.
+    let me = unsafe { libc::getuid() };
+    for (i, b) in o.bridges.iter().enumerate() {
+        let lp = o.dir.join("bridge").join(i.to_string());
+        let listener = rbinit::bridge::listen(&lp).unwrap_or_else(|e| die(&format!("bridge {}: cannot listen on {}: {e}", b.guest.display(), lp.display())));
+        // who may connect: the namespace's root (= us) and the one uid it was given (as the host sees it)
+        let mut allowed_peers = vec![me];
+        if let Some(h) = b.uid.and_then(|n| host_of_inside(&ur, sub_u.0, n)) {
+            allowed_peers.push(h);
+        }
+        with_bridges.adds.push(Add { host: lp, guest: b.guest.clone(), rw: true, own: b.uid });
+        bridges.push(rbinit::bridge::Bridge { listener, real: b.real.clone(), kind: b.kind, real_uid: me, allowed_peers, label: b.guest.display().to_string() });
+    }
+    let o = &with_bridges;
     // SAFETY: async-signal-safe handler that only stores an atomic.
     unsafe {
         for s in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
@@ -381,6 +494,8 @@ fn supervise(o: &Opts) -> i32 {
     drop(p2c_r);
     let rc;
     let mut userns: Option<fs::File> = None;
+    let mut bridges = Some(bridges);
+    let mut relay: Option<rbinit::bridge::Relay> = None;
     'run: {
         if read_fd(&c2p_r, 1).is_none() {
             eprintln!("rbnative: the sandbox process died before its user namespace existed");
@@ -406,6 +521,12 @@ fn supervise(o: &Opts) -> i32 {
         }
         userns = fs::File::open(format!("/proc/{pid}/ns/user")).ok();
         write_fd(&p2c_w, b"M");
+        if let Some(b) = bridges.take().filter(|b| !b.is_empty()) {
+            match rbinit::bridge::Relay::spawn(b) {
+                Ok(r) => relay = Some(r),
+                Err(e) => eprintln!("rbnative: cannot start the bridge relay: {e}"),
+            }
+        }
         let Some(b) = read_fd(&c2p_r, 4) else {
             eprintln!("rbnative: the sandbox died while building its namespaces");
             rc = reap_exit(pid);
@@ -466,9 +587,16 @@ fn supervise(o: &Opts) -> i32 {
             std::thread::sleep(Duration::from_millis(50));
         }
         let _ = t0;
+        // the janitor forks: no relay thread may be running then
+        if let Some(r) = relay.take() {
+            r.stop();
+        }
         return finish(o, cg, userns, rc);
     }
     // timeout / interrupt / failure path
+    if let Some(r) = relay.take() {
+        r.stop();
+    }
     let mut st = 0;
     // SAFETY: reaping our child (it may already be gone).
     unsafe { libc::waitpid(pid, &mut st, 0) };
@@ -674,6 +802,9 @@ fn sandbox_env(o: &Opts) -> Vec<(String, String)> {
     if o.gpu {
         v.push(("RB_GPU".into(), "1".into()));
     }
+    if o.v4l2_dec {
+        v.push(("RB_V4L2_DEC".into(), "1".into()));
+    }
     if let Some(k) = o.wayland_fd {
         v.push(("RB_WAYLAND_FD".into(), k.to_string()));
     }
@@ -736,6 +867,23 @@ fn sandbox(o: &Opts) -> io::Result<Vec<String>> {
             eprintln!("rbnative: warning: {e}");
         }
     }
+    if o.v4l2_dec {
+        // the stateful video decoder (qcom-venus-decoder on the OnePlus 6T, s5p-mfc-dec on the Tensor G4 Pixel 9a): found by its name, whatever /dev/videoN it got
+        let found = std::fs::read_dir("/sys/class/video4linux").ok().and_then(|d| {
+            d.filter_map(|e| e.ok()).find(|e| {
+                std::fs::read_to_string(e.path().join("name")).map(|n| matches!(n.trim(), "qcom-venus-decoder" | "s5p-mfc-dec")).unwrap_or(false)
+            })
+        });
+        match found {
+            Some(e) => {
+                let src = Path::new("/dev").join(e.file_name());
+                if let Err(err) = sys::bind(&src, g("dev/video-decoder"), false) {
+                    eprintln!("rbnative: warning: {err}");
+                }
+            }
+            None => note(o, "no V4L2 video decoder (qcom-venus-decoder / s5p-mfc-dec), skipped"),
+        }
+    }
     sys::mount_fs("devpts", g("dev/pts"), "devpts", libc::MS_NOSUID | libc::MS_NOEXEC, Some("mode=0620,ptmxmode=0666,newinstance"))?;
     sys::symlink("pts/ptmx", &g("dev/ptmx"))?;
     for (l, t) in [("fd", "/proc/self/fd"), ("stdin", "/proc/self/fd/0"), ("stdout", "/proc/self/fd/1"), ("stderr", "/proc/self/fd/2")] {
@@ -755,7 +903,7 @@ fn sandbox(o: &Opts) -> io::Result<Vec<String>> {
     o.prog[0] = prog_host.to_string_lossy().into_owned();
     let o = &o;
     let mut adds = o.adds.clone();
-    adds.push(Add { host: prog_host.clone(), guest: prog_host.clone(), rw: false });
+    adds.push(Add { host: prog_host.clone(), guest: prog_host.clone(), rw: false, own: None });
     for (i, a) in adds.iter().enumerate() {
         let dst = g(&a.guest.to_string_lossy());
         let mut src = a.host.clone();
@@ -774,6 +922,18 @@ fn sandbox(o: &Opts) -> io::Result<Vec<String>> {
         sys::bind(&src, &dst, true)?;
         if !a.rw {
             sys::remount_ro(&dst)?;
+        }
+        if let Some(uid) = a.own {
+            // the bound inode is the host's: its owner becomes the sandbox's `uid` (a subuid as the host sees it), so a service running as
+            // that uid can write where the user's own account (the namespace's root) could, and nobody else in the sandbox can
+            // SAFETY: chown / chmod on a valid NUL-terminated path.
+            unsafe {
+                let c = cs(&dst);
+                if libc::chown(c.as_ptr(), uid, uid) != 0 {
+                    return Err(io::Error::other(format!("chown {} to {uid}: {}", dst.display(), io::Error::last_os_error())));
+                }
+                libc::chmod(c.as_ptr(), if src.is_dir() { 0o755 } else { 0o600 });
+            }
         }
     }
     if let Some(out) = &o.out_dir {
@@ -861,7 +1021,7 @@ fn loopback_up() -> io::Result<()> {
             ifr.ifr_name[i] = *b as libc::c_char;
         }
         ifr.ifr_ifru.ifru_flags = (libc::IFF_UP | libc::IFF_RUNNING) as i16;
-        let r = libc::ioctl(s, libc::SIOCSIFFLAGS, &ifr);
+        let r = libc::ioctl(s, libc::SIOCSIFFLAGS as _, &ifr);
         let e = io::Error::last_os_error();
         libc::close(s);
         if r != 0 {

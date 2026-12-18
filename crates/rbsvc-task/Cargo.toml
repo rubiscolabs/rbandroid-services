@@ -15,6 +15,7 @@ rbabi-intent = { path = "../rbabi-intent" }
 rbabi-app = { path = "../rbabi-app" }
 rbabi-lifecycle = { path = "../rbabi-lifecycle" }
 rbabi-window = { path = "../rbabi-window" }
+rbabi-notif = { path = "../rbabi-notif" }
 rbtask = { path = "../rbtask" }
 libc.workspace = true
 

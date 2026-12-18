@@ -500,6 +500,30 @@ fn app_zygote_children_use_the_app_zygote_uid_range() {
 }
 
 #[test]
+fn a_fixed_isolated_uid_is_not_taken_from_the_range() {
+    // `ActivityManagerInternal.startIsolatedProcess(entryPoint, args, name, abi, uid, crashHandler)`: the WebView relro creator
+    // runs as SHARED_RELRO_UID (1037), with an entry point instead of an Application
+    let mut w = World::new();
+    let app = w.app("android", 1000);
+    let mut req = StartRequest::new(&app, HostingRecord::new(HostingType::Other("webview_loader".into()), "WebViewLoader-x86_64"));
+    req.process_name = "WebViewLoader-x86_64".into();
+    req.isolated = true;
+    req.isolated_uid = Some(1037);
+    req.isolated_entry_point = Some(("android.webkit.WebViewLibraryLoader$RelroFileCreator".into(), vec!["pkg".into(), "lib.so".into()]));
+    let p = w.pm.start_process(w.t, req).proc().unwrap();
+    let fx = w.fx();
+    assert_eq!(w.pm.process(p).unwrap().uid, 1037);
+    assert!(start_requests(&fx)[0].isolated);
+    // the range is untouched: the next ordinary isolated process still gets the first isolated uid
+    let app2 = w.app("com.example.iso", 10086);
+    let mut r2 = StartRequest::new(&app2, HostingRecord::new(HostingType::Service, "s"));
+    r2.isolated = true;
+    r2.process_name = "com.example.iso:x".into();
+    let p2 = w.pm.start_process(w.t, r2).proc().unwrap();
+    assert_eq!(w.pm.process(p2).unwrap().uid, 99_000);
+}
+
+#[test]
 fn duplicate_attach_of_the_same_process_rebinds_without_a_death_event() {
     let mut w = World::new();
     let app = w.app("com.example.dup", 10085);

@@ -34,7 +34,9 @@ impl WindowManager {
                     legacy_config_insets: info.legacy_config_insets,
                     starting_expected: info.starting_window_expected,
                     has_starting: false,
+                    splash: false,
                     visible_requested: false,
+                    closing: false,
                     requested_orientation: orient::UNSET,
                     drawn_reported: false,
                     order,
@@ -48,6 +50,40 @@ impl WindowManager {
         Ok(())
     }
 
+    /// `ActivityRecord.reparent(task)`: the activity (its windows and their layers) moves to another task, e.g. the activity that
+    /// enters picture-in-picture leaves its task for the pinned one. The layers are reparented (`ReparentLayer`) and the windows laid
+    /// out again against the new task's bounds and configuration.
+    pub fn reparent_app_token(&mut self, token: TokenId, task: TaskId) -> Result<(), WmError> {
+        if !self.tasks.contains_key(&task) {
+            return Err(WmError::IllegalArgument(format!("unknown task {task:?}")));
+        }
+        let display = self.tasks[&task].info.display;
+        let Some(t) = self.tokens.get_mut(&token) else {
+            return Err(WmError::IllegalArgument(format!("unknown token {token:?}")));
+        };
+        let Some(a) = t.activity.as_mut() else {
+            return Err(WmError::IllegalArgument(format!("{token:?} is not an activity token")));
+        };
+        if a.task == task {
+            return Ok(());
+        }
+        a.task = task;
+        t.display = display;
+        let wins = t.windows.clone();
+        for id in wins {
+            let Some(w) = self.windows.get(&id) else { continue };
+            // sub-windows hang off their parent window and move with it
+            if w.parent.is_some() {
+                continue;
+            }
+            if let Some(layer) = w.layer {
+                self.emit(Effect::ReparentLayer { layer, window: id, parent: LayerParent::Task(task) });
+            }
+        }
+        self.place();
+        Ok(())
+    }
+
     /// The activity was destroyed/removed: its windows are removed with it.
     pub fn remove_app_token(&mut self, token: TokenId) {
         self.remove_token_inner(token);
@@ -55,18 +91,79 @@ impl WindowManager {
     }
 
     fn remove_token_inner(&mut self, token: TokenId) {
+        self.remove_starting(token, StartingRemoval::Destroyed);
         let Some(t) = self.tokens.get(&token) else { return };
         let display = t.display;
         let wins: Vec<WindowId> = t.windows.clone();
+        self.token_removing = Some(token);
         for w in wins {
             self.remove_window_inner(w);
         }
+        self.token_removing = None;
         self.tokens.remove(&token);
         if let Some(dc) = self.displays.get_mut(&display) {
             if dc.focused_app == Some(token) {
                 dc.focused_app = None;
             }
         }
+    }
+
+    /// `ActivityRecord.addStartingWindow` for a splash screen the adapter draws itself (the system's, not the app's: it exists before the
+    /// app's process does). Returns `Ok(true)` when it was added (`Effect::StartingWindowAdded`, and a timeout is scheduled), `Ok(false)`
+    /// when none is needed: the activity already drew, or already has one. It stays until the activity's first window has drawn
+    /// (`Effect::StartingWindowRemoved { Drawn }`, after the effects that show that window), the activity is destroyed or its task is
+    /// removed, or [`STARTING_WINDOW_TIMEOUT_MS`] passed.
+    pub fn add_starting_window(&mut self, token: TokenId) -> Result<bool, WmError> {
+        let Some(t) = self.tokens.get(&token) else {
+            return Err(WmError::IllegalArgument(format!("unknown token {token:?}")));
+        };
+        let Some(a) = t.activity.as_ref() else {
+            return Err(WmError::IllegalArgument(format!("{token:?} is not an activity token")));
+        };
+        let task = a.task;
+        let drawn = a.drawn_reported || t.windows.iter().filter_map(|w| self.windows.get(w)).any(|w| w.attrs.is_app_window() && w.attrs.type_ != wtype::TYPE_APPLICATION_STARTING && w.draw_state == DrawState::HasDrawn);
+        if a.splash || drawn {
+            return Ok(false);
+        }
+        self.tokens.get_mut(&token).unwrap().activity.as_mut().unwrap().splash = true;
+        self.emit(Effect::StartingWindowAdded { token, task });
+        self.emit(Effect::ScheduleStartingTimeout { token, delay_ms: STARTING_WINDOW_TIMEOUT_MS });
+        Ok(true)
+    }
+
+    /// Whether the activity's starting window is up.
+    pub fn has_starting_window(&self, token: TokenId) -> bool {
+        self.tokens.get(&token).and_then(|t| t.activity.as_ref()).is_some_and(|a| a.splash)
+    }
+
+    /// `H.STARTING_WINDOW_TIMEOUT`: the splash of an activity that never drew goes anyway.
+    pub fn starting_window_timeout(&mut self, token: TokenId) {
+        self.remove_starting(token, StartingRemoval::TimedOut);
+    }
+
+    pub(crate) fn remove_starting(&mut self, token: TokenId, reason: StartingRemoval) {
+        let Some(a) = self.tokens.get_mut(&token).and_then(|t| t.activity.as_mut()) else { return };
+        if !std::mem::replace(&mut a.splash, false) {
+            return;
+        }
+        let task = a.task;
+        // `ActivityRecord.transferStartingWindow`: an activity that finishes before it drew hands its splash to the next one of its task that has
+        // not drawn either (a trampoline); the splash only goes when that one has drawn
+        if reason == StartingRemoval::Destroyed {
+            let to = self
+                .tokens
+                .iter()
+                .filter(|(id, t)| **id != token && t.activity.as_ref().is_some_and(|x| x.task == task && !x.splash && !x.drawn_reported && !x.closing))
+                .max_by_key(|(_, t)| t.activity.as_ref().map_or(0, |x| x.order))
+                .map(|(id, _)| *id);
+            if let Some(to) = to {
+                self.tokens.get_mut(&to).unwrap().activity.as_mut().unwrap().splash = true;
+                self.emit(Effect::StartingWindowTransferred { from: token, to, task });
+                self.emit(Effect::ScheduleStartingTimeout { token: to, delay_ms: STARTING_WINDOW_TIMEOUT_MS });
+                return;
+            }
+        }
+        self.emit(Effect::StartingWindowRemoved { token, task, reason });
     }
 
     /// `ActivityRecord.setVisibility`/`setClientVisible`: the activity became (in)visible.
@@ -81,7 +178,28 @@ impl WindowManager {
         if !visible {
             a.drawn_reported = false;
         }
+        let was_closing = std::mem::replace(&mut a.closing, false);
         let wins = t.windows.clone();
+        if visible && was_closing {
+            // shown again before the hide was committed (a trampoline activity finished): nothing changed for the client
+            self.place();
+            return;
+        }
+        if !visible {
+            // the old activity's windows that are on screen stay there until the replacement has drawn (`commit_closing`)
+            let on_screen = wins.iter().any(|id| self.windows.get(id).is_some_and(|w| w.layer_shown && w.attrs.type_ != wtype::TYPE_APPLICATION_STARTING));
+            if wm_trace_on() {
+                eprintln!("rbwm: token {token:?} hidden: on screen {on_screen}, windows {wins:?}");
+            }
+            if on_screen && closing_hold_enabled() {
+                if let Some(a) = self.tokens.get_mut(&token).and_then(|t| t.activity.as_mut()) {
+                    a.closing = true;
+                }
+                self.emit(Effect::ScheduleClosingTimeout { token, delay_ms: CLOSING_TIMEOUT_MS });
+                self.place();
+                return;
+            }
+        }
         for id in wins {
             let Some(w) = self.windows.get_mut(&id) else { continue };
             // The starting window is never hidden.
@@ -98,6 +216,54 @@ impl WindowManager {
             self.emit(Effect::DispatchAppVisibility { window: id, visible, seq_id });
         }
         self.place();
+    }
+
+    /// `WindowManagerService.H.APP_TRANSITION_TIMEOUT`: the closing activity's windows are hidden at last even if the
+    /// replacement never drew (a crashed or stuck app).
+    pub fn closing_timeout(&mut self, token: TokenId) {
+        let closing = self.tokens.get(&token).and_then(|t| t.activity.as_ref()).is_some_and(|a| a.closing);
+        let lingering = self.lingering.iter().any(|l| l.token == token);
+        if closing {
+            self.commit_closing(token);
+        }
+        if lingering {
+            // the replacement never drew: the old picture goes anyway
+            let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.lingering).into_iter().partition(|l| l.token == token);
+            self.lingering = keep;
+            for l in gone {
+                self.destroy_lingering(l);
+            }
+        }
+        if closing || lingering {
+            self.place();
+        }
+    }
+
+    /// Gives up every old window frame that waits for its activity's new window (see [`WindowManager::closing_timeout`]).
+    pub fn drop_lingering(&mut self) {
+        for l in std::mem::take(&mut self.lingering) {
+            self.destroy_lingering(l);
+        }
+        self.place();
+    }
+
+    /// `ActivityRecord.commitVisibility(false)`: the hide the transition held back goes out: the client is told, the layer hides.
+    pub(crate) fn commit_closing(&mut self, token: TokenId) {
+        let Some(t) = self.tokens.get_mut(&token) else { return };
+        let Some(a) = t.activity.as_mut() else { return };
+        if !std::mem::replace(&mut a.closing, false) {
+            return;
+        }
+        let wins = t.windows.clone();
+        self.exit_pending.extend(wins.iter().copied());
+        for id in wins {
+            let Some(w) = self.windows.get_mut(&id) else { continue };
+            if w.attrs.type_ == wtype::TYPE_APPLICATION_STARTING {
+                continue;
+            }
+            w.sent_app_visible = Some(false);
+            self.emit(Effect::DispatchAppVisibility { window: id, visible: false, seq_id: -1 });
+        }
     }
 
     /// `ActivityRecord.setRequestedOrientation` (`ActivityInfo.SCREEN_ORIENTATION_*`).
@@ -173,6 +339,11 @@ impl WindowManager {
         Ok(())
     }
 
+    /// The bounds of a task's window.
+    pub fn task_bounds(&self, task: TaskId) -> Option<Rect> {
+        self.tasks.get(&task).map(|t| t.info.bounds)
+    }
+
     /// Updates the bounds of a task (the shell moved/resized its window).
     pub fn set_task_bounds(&mut self, task: TaskId, bounds: Rect) -> Result<(), WmError> {
         let t = self.tasks.get_mut(&task).ok_or_else(|| WmError::IllegalArgument(format!("unknown task {task:?}")))?;
@@ -208,6 +379,10 @@ impl WindowManager {
     /// the focused window is picked among that task's (and system) windows.
     pub fn focus_task(&mut self, task: TaskId) -> Result<(), WmError> {
         let display = self.tasks.get(&task).map(|t| t.info.display).ok_or_else(|| WmError::IllegalArgument(format!("unknown task {task:?}")))?;
+        // a pinned task cannot take focus (`WindowConfiguration.canReceiveKeys`) and is on top anyway
+        if self.tasks.get(&task).is_some_and(|t| t.info.windowing_mode == crate::consts::wmode::WINDOWING_MODE_PINNED) {
+            return Ok(());
+        }
         let top = self
             .tokens
             .iter()
@@ -304,6 +479,7 @@ impl WindowManager {
         let old = self.display_bounds(display);
         let changed = self.dm.set_rotation(display, rotation)?;
         if changed {
+            self.apply_shell_insets();
             self.follow_display_bounds(display, old);
             // Bars are in the old rotation's coordinates until the shell resends them.
             let new_rot = self.dm.rotation(display);
@@ -319,7 +495,18 @@ impl WindowManager {
     pub fn set_display_size(&mut self, display: DisplayId, width: i32, height: i32, density_dpi: i32) -> Result<(), WmError> {
         let old = self.display_bounds(display);
         self.dm.set_natural_size(display, width, height, density_dpi)?;
+        self.apply_shell_insets();
         self.follow_display_bounds(display, old);
+        self.place();
+        Ok(())
+    }
+
+    /// [`set_display_size`](Self::set_display_size) for freeform desktop windows: the display only provides room, **no task follows it**. Fullscreen-mode
+    /// tasks whose bounds equal the old display bounds normally take the new ones (a phone turning); a desktop window has bounds of its own (the user's
+    /// window), and another window growing the display must never change them.
+    pub fn set_display_size_keep_tasks(&mut self, display: DisplayId, width: i32, height: i32, density_dpi: i32) -> Result<(), WmError> {
+        self.dm.set_natural_size(display, width, height, density_dpi)?;
+        self.apply_shell_insets();
         self.place();
         Ok(())
     }
@@ -529,7 +716,7 @@ impl WindowManager {
 
     /// Layers that currently exist (created and not yet destroyed).
     pub fn live_layers(&self) -> Vec<LayerId> {
-        self.windows.values().filter_map(|w| w.layer).collect()
+        self.windows.values().filter_map(|w| w.layer).chain(self.lingering.iter().map(|l| l.layer)).collect()
     }
 
     pub fn window_count(&self) -> usize {

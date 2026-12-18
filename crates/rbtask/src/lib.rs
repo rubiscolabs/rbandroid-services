@@ -17,6 +17,8 @@ mod effects;
 mod lifecycle;
 mod manager;
 mod model;
+mod pip;
+mod pipmode;
 mod process;
 mod recents;
 mod starter;
@@ -25,6 +27,7 @@ mod types;
 
 pub use effects::*;
 pub use lifecycle::{compute_task_affinity, FinishResult};
-pub use manager::{TaskManager, TaskManagerConfig};
+pub use manager::{ActivityResultEvent, TaskManager, TaskManagerConfig};
 pub use model::timeouts;
+pub use pip::*;
 pub use types::*;

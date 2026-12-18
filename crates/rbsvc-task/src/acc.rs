@@ -98,11 +98,20 @@ impl AccBinder {
             }
             tx::FINISH_ACTIVITY => {
                 let code = a.int()?;
-                let data = a.intent()?;
+                let data = match a.intent() {
+                    Ok(d) => d,
+                    Err(e) => {
+                        eprintln!("rbserver: task: finishActivity (code {code}): the result intent cannot be read: {e:?}");
+                        return Err(e);
+                    }
+                };
                 let finish_task = a.int()?;
                 let r = match tok {
                     Some(t) => Ok(svc.finish_activity(t, code, data, finish_task)),
-                    None => Ok(false),
+                    None => {
+                        eprintln!("rbserver: task: finishActivity (code {code}): unknown activity token");
+                        Ok(false)
+                    }
                 };
                 Ok(reply_with(r, reply, oneway, |p, v| p.write_bool(v)))
             }
@@ -145,19 +154,43 @@ impl AccBinder {
                 Ok(reply_with(Ok(()), reply, oneway, |_, _| {}))
             }
             tx::ENTER_PICTURE_IN_PICTURE_MODE => {
-                // no picture-in-picture: the activity stays where it is (`enterPictureInPictureMode` = false)
-                let _params = a.typed::<PictureInPictureParams>().unwrap_or(None);
-                Ok(reply_with(Ok(false), reply, oneway, |p, v| p.write_bool(v)))
+                // (token, PictureInPictureParams): an unreadable or missing `params` is the NPE a null argument throws in Java
+                let params = a.typed::<PictureInPictureParams>();
+                if let Err(e) = &params {
+                    // an icon we cannot read (a `ColorStateList` tint, a hardware bitmap): refuse to enter rather than throw into the app
+                    eprintln!("rbsvc-task: enterPictureInPictureMode: unreadable PictureInPictureParams ({e}): not entering");
+                    return Ok(reply_with(Ok(false), reply, oneway, |p, v| p.write_bool(v)));
+                }
+                let r = match (tok, params.ok().flatten()) {
+                    (Some(t), Some(p)) => svc.enter_picture_in_picture_mode(t, &p),
+                    (None, _) => Err(Status::illegal_state("enterPictureInPictureMode: Can't find activity for token")),
+                    (_, None) => Err(Status::null_pointer("enterPictureInPictureMode: null params")),
+                };
+                Ok(reply_with(r, reply, oneway, |p, v| p.write_bool(v)))
             }
             tx::SET_PICTURE_IN_PICTURE_PARAMS => {
-                let _params = a.typed::<PictureInPictureParams>().unwrap_or(None);
-                Ok(reply_with(Ok(()), reply, oneway, |_, _| {}))
+                let params = a.typed::<PictureInPictureParams>();
+                if let Err(e) = &params {
+                    eprintln!("rbsvc-task: setPictureInPictureParams: unreadable PictureInPictureParams ({e}): ignored");
+                    return Ok(reply_with(Ok(()), reply, oneway, |_, _| {}));
+                }
+                let r = match (tok, params.ok().flatten()) {
+                    (Some(t), Some(p)) => svc.set_picture_in_picture_params(t, &p),
+                    (None, _) => Err(Status::illegal_state("setPictureInPictureParams: Can't find activity for token")),
+                    (_, None) => Err(Status::null_pointer("setPictureInPictureParams: null params")),
+                };
+                Ok(reply_with(r, reply, oneway, |_, _| {}))
             }
             tx::SET_TASK_DESCRIPTION => {
                 // the TaskDescription is the last argument: an undecodable one (bitmap icon) is kept partial
+                let t0 = std::time::Instant::now();
                 let td = a.typed::<TaskDescription>().unwrap_or(None);
+                let t1 = t0.elapsed();
                 if let (Some(t), Some(td)) = (tok, td) {
                     svc.set_task_description(t, td);
+                }
+                if t0.elapsed().as_millis() >= 20 {
+                    eprintln!("rbsvc-task: setTaskDescription slow: parse {} ms, apply {} ms", t1.as_millis(), (t0.elapsed() - t1).as_millis());
                 }
                 Ok(reply_with(Ok(()), reply, oneway, |_, _| {}))
             }
@@ -353,7 +386,10 @@ impl IActivityClientController for AccImpl {
     fn set_handoff_enabled(&self, _t: &SpIBinder, _e: bool, _a: bool) -> R<()> {
         Ok(())
     }
-    fn set_should_dock_big_overlays(&self, _t: &SpIBinder, _s: bool) -> R<()> {
+    fn set_should_dock_big_overlays(&self, t: &SpIBinder, s: bool) -> R<()> {
+        if let Some(t) = self.tok(t) {
+            self.svc.set_should_dock_big_overlays(t, s);
+        }
         Ok(())
     }
     fn toggle_freeform_windowing_mode(&self, _t: &SpIBinder) -> R<()> {

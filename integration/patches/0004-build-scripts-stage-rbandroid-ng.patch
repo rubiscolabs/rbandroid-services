@@ -1,0 +1,24 @@
+--- a/rbimage/build-oneplus6t.sh	2026-12-15 19:54:42.838804613 -0500
++++ b/rbimage/build-oneplus6t.sh	2026-12-15 19:54:42.873959757 -0500
+@@ -67,6 +67,9 @@
+ 	# Rubisco's Android files, as they are now (not an older staging).
+ 	echo "==> Staging rbandroid (rbandroid/build.sh --restage)"
+ 	"$(pwd)/../rbandroid/build.sh" --restage
++	# Our own Android stack (rbandroid-services), staged for the image next to Waydroid. Needs rbandroid-services built (docs/INTEGRATION.md).
++	echo "==> Staging rbandroid-ng (rbandroid-ng/build.sh)"
++	"$(pwd)/../rbandroid-ng/build.sh"
+ 	# Rubisco's own kernel (kernel/): built once for every device, and the 6T's
+ 	# part of it staged where the Containerfile copies it from. Rootless.
+ 	echo "==> Building the kernel (kernel/build.sh)"
+--- a/rbimage/oneplus6t/publish.sh	2026-12-15 19:54:42.845804664 -0500
++++ b/rbimage/oneplus6t/publish.sh	2026-12-15 19:54:42.874240275 -0500
+@@ -35,6 +35,9 @@
+ 	# Rubisco's Android files, as they are now (not an older staging).
+ 	echo "==> Staging rbandroid (rbandroid/build.sh --restage)"
+ 	"$(pwd)/../rbandroid/build.sh" --restage
++	# Our own Android stack (rbandroid-services), staged for the image next to Waydroid. Needs rbandroid-services built (docs/INTEGRATION.md).
++	echo "==> Staging rbandroid-ng (rbandroid-ng/build.sh)"
++	"$(pwd)/../rbandroid-ng/build.sh"
+ 	if [[ -z "${CONTAINERFILE:-}" ]]; then
+ 		# Rubisco's own kernel (rbimage/kernel), staged where the Containerfile copies it from.
+ 		echo "==> Building the kernel (rbimage/kernel/build.sh)"

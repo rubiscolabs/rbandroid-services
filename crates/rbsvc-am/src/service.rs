@@ -259,9 +259,12 @@ impl IActivityManager for AmService {
         Ok(self.core.kill_pids(pids, reason))
     }
     fn start_instrumentation(&self, class_name: &ComponentName, _profile_file: &str, flags: i32, arguments: Option<&Bundle>, watcher: Option<&SpIBinder>, connection: Option<&SpIBinder>, user_id: i32, _abi_override: &str) -> rbbinder::Result<bool> {
-        self.system_only("startInstrumentation()")?;
+        // AMS: a user build lets root, the shell, the system and a process that is itself instrumented (a test starting another instrumentation) in
+        if !self.core.has_active_instrumentation(calling_pid()) {
+            self.system_only("startInstrumentation()")?;
+        }
         let user = if user_id < 0 { 0 } else { user_id };
-        match self.core.start_instrumentation(class_name, flags, arguments, watcher, connection, user, calling_pid()) {
+        match self.core.start_instrumentation(class_name, flags, arguments, watcher, connection, user, calling_pid(), calling_uid() as i32) {
             Ok(b) => Ok(b),
             Err(m) => Err(Status::illegal_argument(m)),
         }
@@ -271,6 +274,23 @@ impl IActivityManager for AmService {
     }
     fn finish_instrumentation(&self, target: &SpIBinder, result_code: i32, results: &Bundle) -> rbbinder::Result<()> {
         self.core.finish_instrumentation(target, result_code, results);
+        Ok(())
+    }
+    fn start_delegate_shell_permission_identity(&self, uid: i32, permissions: &[String]) -> rbbinder::Result<()> {
+        // ActivityManagerService: only the shell (or root) may delegate its identity
+        let w = who();
+        if w.uid != 2000 && w.uid != 0 {
+            return Err(Status::security(format!("Permission Denial: startDelegateShellPermissionIdentity from pid={}, uid={}", w.pid, w.uid)));
+        }
+        self.core.host.perms.start_shell_delegate(w.uid, uid, permissions);
+        Ok(())
+    }
+    fn stop_delegate_shell_permission_identity(&self) -> rbbinder::Result<()> {
+        let w = who();
+        if w.uid != 2000 && w.uid != 0 {
+            return Err(Status::security(format!("Permission Denial: stopDelegateShellPermissionIdentity from pid={}, uid={}", w.pid, w.uid)));
+        }
+        self.core.host.perms.stop_shell_delegate(w.uid);
         Ok(())
     }
     fn force_stop_package(&self, package_name: &str, user_id: i32) -> rbbinder::Result<()> {
@@ -315,7 +335,8 @@ impl IActivityManager for AmService {
         self.system_only("killProcessesBelowForeground()")?;
         Ok(self.core.kill_processes_below_foreground(reason) > 0)
     }
-    fn kill_package_dependents(&self, _p: &str, _u: i32) -> rbbinder::Result<()> {
+    fn kill_package_dependents(&self, p: &str, u: i32) -> rbbinder::Result<()> {
+        self.core.kill_package_dependents(p, u);
         Ok(())
     }
     fn kill_processes_when_imperceptible(&self, _pids: &[i32], _r: &str) -> rbbinder::Result<()> {
@@ -466,7 +487,8 @@ impl IActivityManager for AmService {
     fn close_system_dialogs(&self, _reason: &str) -> rbbinder::Result<()> {
         Ok(())
     }
-    fn add_package_dependency(&self, _p: &str) -> rbbinder::Result<()> {
+    fn add_package_dependency(&self, p: &str) -> rbbinder::Result<()> {
+        self.core.add_package_dependency(rbbinder::calling_pid(), p);
         Ok(())
     }
     fn get_life_monitor(&self) -> rbbinder::Result<std::os::fd::OwnedFd> {
@@ -605,7 +627,11 @@ impl AmBinder {
                 }
                 OK
             }
-            Err(HErr::Transport(s)) => s,
+            Err(HErr::Transport(s)) => {
+                // a by-hand decoder refused the request: say so (the client only sees BAD_VALUE / IllegalArgumentException in BinderProxy.transactNative)
+                eprintln!("rbsvc-am: request from pid {} uid {} could not be decoded: status {s} ({:?}) (data {} bytes, {} object(s))", calling_pid(), calling_uid(), rbabi_intent::last_error(), data.data_size(), data.object_count());
+                s
+            }
             Err(HErr::Exc(e)) => {
                 if !oneway {
                     exception_reply(reply, &e);

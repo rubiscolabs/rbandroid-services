@@ -1,5 +1,6 @@
 //! Internal model: `ActivityRecord` and `Task` (Android: `ActivityRecord.java`, `Task.java`).
 
+use crate::pip::PictureInPictureParams;
 use crate::types::*;
 
 /// Timeouts (ActivityRecord.java / ActivityTaskSupervisor.java), milliseconds.
@@ -78,6 +79,23 @@ pub(crate) struct ActivityRecord {
     pub stop_deadline: Option<u64>,
     pub destroy_deadline: Option<u64>,
     pub idle_deadline: Option<u64>,
+    /// `ActivityRecord.pictureInPictureArgs`.
+    pub pip_args: PictureInPictureParams,
+    /// `ActivityRecord.supportsEnterPipOnTaskSwitch`: a task switch is under way, so this activity may enter PiP
+    /// while it pauses (`Task.enableEnterPipOnTaskSwitch`); cleared once pinned and when its pause completes.
+    pub enter_pip_on_task_switch: bool,
+    /// `mPauseSchedulePendingForPip`: the pause waits for the PiP entry (auto-enter).
+    pub pause_pending_for_pip: bool,
+    /// `mAutoEnteringPip` while the entry is running.
+    pub auto_entering_pip: bool,
+    /// `ActivityOptions.disallowEnterPictureInPictureWhileLaunching` of the launch that is covering this activity: it may not
+    /// auto-enter PiP before this time (the shell hides the old task a moment after the launch, which Android handles inside
+    /// the launch itself).
+    pub pip_disallowed_until: u64,
+    /// `ActivityRecord.shouldDockBigOverlays`.
+    pub should_dock_big_overlays: bool,
+    /// `ActivityOptions.makeLaunchIntoPip`: this record was launched straight into PiP.
+    pub launch_into_pip: bool,
 }
 
 impl ActivityRecord {
@@ -117,6 +135,22 @@ pub(crate) struct Task {
     pub max_recents: i32,
     /// The `ActivityInfo` the task identity (base intent) was taken from.
     pub info: Option<ActivityInfo>,
+    /// Set while the task is the (one) pinned root task of the display.
+    pub pip: Option<PipTask>,
+    /// `Task.mChildPipActivity`: the pinned task this task gave its top activity to.
+    pub child_pip_task: Option<TaskId>,
+}
+
+/// What a pinned task remembers (`Task.mLastNonFullscreenBounds`, `ActivityRecord.mLastParentBeforePip`, the stash state).
+#[derive(Clone, Debug)]
+pub(crate) struct PipTask {
+    /// `ActivityRecord.getLastParentBeforePip`: the task the activity returns to on expand (it exists only when
+    /// the activity had company in its task: a single activity task is pinned as it is).
+    pub last_parent: Option<TaskId>,
+    /// Windowing mode and bounds the window had before: restored when it leaves PiP.
+    pub restore: Configuration,
+    /// `PictureInPictureUiState`.
+    pub stashed: bool,
 }
 
 impl Task {
@@ -146,6 +180,8 @@ impl Task {
             in_remove_task: false,
             max_recents: 16,
             info: None,
+            pip: None,
+            child_pip_task: None,
         }
     }
 

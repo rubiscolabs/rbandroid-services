@@ -27,6 +27,8 @@ pub struct TaskManagerConfig {
     pub active_tasks_session_ms: u64,
     /// Configuration new tasks start with.
     pub default_configuration: Configuration,
+    /// Picture-in-picture capabilities and window policy (`docs/core/rbtask.md`, "Picture-in-picture").
+    pub pip: crate::pip::PipConfig,
 }
 
 impl Default for TaskManagerConfig {
@@ -37,6 +39,7 @@ impl Default for TaskManagerConfig {
             max_num_visible_recent_tasks: -1,
             active_tasks_session_ms: 7 * 24 * 60 * 60 * 1000,
             default_configuration: Configuration::default(),
+            pip: crate::pip::PipConfig::default(),
         }
     }
 }
@@ -99,9 +102,32 @@ pub struct TaskManager {
     /// Bumped when a pause/resume/launch/process start is initiated (`resumeFocusedTasksTopActivities`
     /// "did something").
     pub(crate) resume_ops: u64,
+    /// `CountQuotaTracker` of `setPictureInPictureParams` aspect ratio changes, per package (ms timestamps).
+    pub(crate) pip_quota: BTreeMap<String, Vec<u64>>,
+    /// Lock task mode is active (`getLockTaskModeState() != LOCK_TASK_MODE_NONE`): no PiP.
+    pub(crate) lock_task_active: bool,
+    /// Stable insets of the display for PiP placement: `[left, top, right, bottom]`.
+    pub(crate) pip_insets: [i32; 4],
+    /// Told when any activity finishes (with its launch intent and the result it set): the credential manager follows the
+    /// activity of a provider's entry this way (`rbsvc-autofill`). Must not call back into the manager.
+    pub(crate) result_observer: Option<std::sync::Arc<dyn Fn(&ActivityResultEvent) + Send + Sync>>,
+}
+
+/// An activity finished: what the observer of [`TaskManager::set_result_observer`] sees.
+#[derive(Clone, Debug)]
+pub struct ActivityResultEvent {
+    pub component: ComponentName,
+    pub intent: Intent,
+    pub result_code: i32,
+    pub data: Option<Intent>,
 }
 
 impl TaskManager {
+    /// Installs the observer of finishing activities (`None` removes it).
+    pub fn set_result_observer(&mut self, f: Option<std::sync::Arc<dyn Fn(&ActivityResultEvent) + Send + Sync>>) {
+        self.result_observer = f;
+    }
+
     pub fn new(cfg: TaskManagerConfig) -> Self {
         Self::with_policy(cfg, Box::new(AllowAll))
     }
@@ -135,6 +161,10 @@ impl TaskManager {
             effects: Vec::new(),
             mutations: 0,
             resume_ops: 0,
+            pip_quota: BTreeMap::new(),
+            lock_task_active: false,
+            pip_insets: [0; 4],
+            result_observer: None,
         }
     }
 
@@ -312,6 +342,11 @@ impl TaskManager {
         self.records.get(&a).map(|r| r.finishing).unwrap_or(false)
     }
 
+    /// `android:configChanges` of the activity: the configuration changes it handles itself (`onConfigurationChanged`) instead of being relaunched.
+    pub fn activity_config_changes(&self, a: ActivityToken) -> Option<u32> {
+        self.records.get(&a).map(|r| r.info.config_changes)
+    }
+
     pub fn activity_component(&self, a: ActivityToken) -> Option<ComponentName> {
         self.records.get(&a).map(|r| r.component.clone())
     }
@@ -367,11 +402,12 @@ impl TaskManager {
 
     /// The focused task: the top-most visible task with a running activity.
     pub fn focused_task(&self) -> Option<TaskId> {
+        // the pinned task is not focusable (`WindowConfiguration.canReceiveKeys`): focus never lands on it
         self.z_order
             .iter()
             .rev()
             .copied()
-            .find(|t| self.task(*t).visible && self.top_running(*t).is_some())
+            .find(|t| self.task(*t).visible && self.task(*t).pip.is_none() && self.top_running(*t).is_some())
     }
 
     /// The activity that currently has the top resumed state (focus), if any.
@@ -493,6 +529,40 @@ impl TaskManager {
             let resumed = t.activities.iter().filter(|a| self.rec(**a).state == ActivityState::Resumed).count();
             if resumed > 1 {
                 return Err(format!("task {tid} has {resumed} resumed activities"));
+            }
+        }
+        // picture-in-picture: one pinned task at most, on top of the z-order, with the pinned windowing mode; nothing else is pinned;
+        // its top activity never RESUMED (not focusable) and it is never the focused task
+        let pinned: Vec<TaskId> = self.tasks.iter().filter(|(_, t)| t.pip.is_some()).map(|(i, _)| *i).collect();
+        if pinned.len() > 1 {
+            return Err(format!("more than one pinned task: {pinned:?}"));
+        }
+        for (tid, t) in &self.tasks {
+            let mode_pinned = t.config.windowing_mode == crate::pip::WINDOWING_MODE_PINNED;
+            if mode_pinned != t.pip.is_some() {
+                return Err(format!("task {tid}: windowing mode {} but pip state {}", t.config.windowing_mode, t.pip.is_some()));
+            }
+            if t.pip.is_some() {
+                if !t.attached {
+                    return Err(format!("pinned task {tid} is not attached"));
+                }
+                if self.z_order.last() != Some(tid) {
+                    return Err(format!("pinned task {tid} is not on top of {:?}", self.z_order));
+                }
+                if self.focused_task() == Some(*tid) {
+                    return Err(format!("pinned task {tid} is focused"));
+                }
+                for a in &t.activities {
+                    let r = self.rec(*a);
+                    if r.state == ActivityState::Resumed && !r.info.has_flag(info_flags::ALWAYS_FOCUSABLE) {
+                        return Err(format!("{a:?} of pinned task {tid} is resumed"));
+                    }
+                }
+            }
+            if let Some(c) = t.child_pip_task {
+                if !self.tasks.contains_key(&c) {
+                    return Err(format!("task {tid} links to missing pinned task {c}"));
+                }
             }
         }
         for l in [&self.stopping, &self.finishing_list, &self.no_history] {

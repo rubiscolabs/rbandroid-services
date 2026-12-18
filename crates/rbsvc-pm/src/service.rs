@@ -428,6 +428,12 @@ impl PmService {
         self.shared.with_pm(|pm| pm.grant_implicit_access(recipient_uid, visible_uid, retain_on_update))
     }
 
+    /// The installer app `package` was force-stopped (`only_awaiting_user` false) or lost its process (true: only its sessions waiting for the
+    /// user): the sessions are abandoned, which takes the shell's confirmation dialogs down. Returns how many.
+    pub fn abandon_sessions_of_installer(&self, package: &str, only_awaiting_user: bool) -> usize {
+        self.shared.with_pm(|pm| pm.abandon_sessions_of_installer(package, only_awaiting_user))
+    }
+
     /// Escape hatch for the embedding server (activity manager queries with `resolve_for_start`, tests).
     pub fn with_pm<R>(&self, f: impl FnOnce(&mut PackageManager) -> R) -> R {
         self.shared.with_pm(f)

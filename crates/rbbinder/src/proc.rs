@@ -570,10 +570,22 @@ impl ProcessState {
         let mut reply = Parcel::new();
         reply.ps = Some(self.me());
         let target = self.local_by_id(tr.cookie);
+        let t0 = std::time::Instant::now();
+        let mut what = String::new();
         let status = match target {
-            Some(obj) => dispatch_local(&obj, tr.code, &mut data, &mut reply, tr.flags),
+            Some(obj) => {
+                let st = dispatch_local(&obj, tr.code, &mut data, &mut reply, tr.flags);
+                if t0.elapsed().as_millis() >= slow_ms() {
+                    what = obj.descriptor();
+                }
+                st
+            }
             None => BAD_TYPE,
         };
+        if !what.is_empty() {
+            // a handler that holds a caller (an app's main thread waits for the reply of a synchronous call) for tens of ms is a stall the user sees
+            eprintln!("rbbinder: SLOW transaction {what} code {} from pid {} took {} ms{}", tr.code, tr.sender_pid, t0.elapsed().as_millis(), if tr.flags & TF_ONE_WAY != 0 { " (one way)" } else { "" });
+        }
         CALLING.with(|c| c.set(saved));
         drop(data);
         if tr.flags & TF_ONE_WAY == 0 {
@@ -747,6 +759,13 @@ impl ProcessState {
 
 /// Runs a call against a local object: the transactions every binder answers
 /// itself, the rest by the object.
+/// `RB_BINDER_SLOW_MS` (default 30): handlers slower than this are logged.
+fn slow_ms() -> u128 {
+    use std::sync::OnceLock;
+    static MS: OnceLock<u128> = OnceLock::new();
+    *MS.get_or_init(|| std::env::var("RB_BINDER_SLOW_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(30))
+}
+
 pub(crate) fn dispatch_local(
     obj: &Arc<dyn Remotable>,
     code: u32,
@@ -764,6 +783,10 @@ pub(crate) fn dispatch_local(
             reply.write_i32(std::process::id() as i32);
             OK
         }
+        SHELL_COMMAND_TRANSACTION => match crate::shellcmd::dispatch(&obj.descriptor(), data) {
+            Some(st) => st,
+            None => obj.on_transact(code, data, reply, flags),
+        },
         _ => obj.on_transact(code, data, reply, flags),
     }
 }

@@ -535,6 +535,26 @@ impl PackageManager {
         Ok(())
     }
 
+    /// The installer app was force-stopped (or died): its unfinished sessions are abandoned, which also cancels the dialogs the shell shows for them
+    /// (`SessionEvent::Finished` -> `ShellPrompt::cancel_user_confirmation`). `only_awaiting_user`: only the committed sessions that wait for the user
+    /// (a died installer keeps the sessions it is still writing). Returns how many.
+    pub fn abandon_sessions_of_installer(&mut self, package: &str, only_awaiting_user: bool) -> usize {
+        let ids: Vec<i32> = self
+            .installer
+            .sessions
+            .iter()
+            .filter(|(_, s)| {
+                let live = if only_awaiting_user { s.state == SessionState::PendingUserAction } else { s.state != SessionState::Finished };
+                live && s.installer_package_name.as_deref() == Some(package)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &ids {
+            self.finish_session(*id, INSTALL_FAILED_ABORTED, Some("The installer was stopped".into()), None, false);
+        }
+        ids.len()
+    }
+
     /// `openSession(sessionId)` -> marks the session active until `close_session`.
     pub fn open_session(&mut self, caller: Caller, id: i32) -> PmResult<()> {
         let s = self.owned_session(caller, id)?;
@@ -729,6 +749,7 @@ impl PackageManager {
                 let installer = s.installer_package_name.clone().unwrap_or_default();
                 let uid = s.installer_uid;
                 let label = s.params.app_label.clone();
+                let base_apk = s.resolved_base_path.clone();
                 let sender = s.receiver;
                 let is_update = self.s.packages.get(&prep.package_name).is_some_and(|p| p.pkg.is_some());
                 // STATUS_PENDING_USER_ACTION with the CONFIRM_INSTALL intent
@@ -736,7 +757,7 @@ impl PackageManager {
                 if let Some(sender) = sender {
                     self.host.send_status(sender, &StatusIntent { status: STATUS_PENDING_USER_ACTION, message: None, package_name: None, session_id: id, legacy_status: 0, other_package_name: None, confirm_intent: Some(confirm), pre_approval: false });
                 }
-                self.host.request_user_confirmation(&ConfirmationRequest { session_id: id, kind: ConfirmationKind::Install { package_name: Some(prep.package_name.clone()), app_label: label, is_update, requester_package: installer, requester_uid: uid, pre_approval: false } });
+                self.host.request_user_confirmation(&ConfirmationRequest { session_id: id, kind: ConfirmationKind::Install { package_name: Some(prep.package_name.clone()), app_label: label, is_update, requester_package: installer, requester_uid: uid, pre_approval: false, apk_path: base_apk } });
                 self.host.session_event(SessionEvent::ActiveChanged(id, false));
             }
         }
@@ -787,7 +808,7 @@ impl PackageManager {
                 let is_update = self.s.packages.get(&pkg).is_some_and(|p| p.pkg.is_some());
                 let confirm = Intent::new(ACTION_CONFIRM_PRE_APPROVAL).with_package(self.cfg.well_known_packages.get("package_installer").map(|s| s.as_str()).unwrap_or("rubisco.shell"));
                 self.host.send_status(receiver, &StatusIntent { status: STATUS_PENDING_USER_ACTION, message: None, package_name: None, session_id: id, legacy_status: 0, other_package_name: None, confirm_intent: Some(confirm), pre_approval: true });
-                self.host.request_user_confirmation(&ConfirmationRequest { session_id: id, kind: ConfirmationKind::Install { package_name: Some(pkg), app_label: label, is_update, requester_package: installer, requester_uid: uid, pre_approval: true } });
+                self.host.request_user_confirmation(&ConfirmationRequest { session_id: id, kind: ConfirmationKind::Install { package_name: Some(pkg), app_label: label, is_update, requester_package: installer, requester_uid: uid, pre_approval: true, apk_path: None } });
             }
         }
         Ok(())

@@ -615,6 +615,14 @@ impl<C: Connection> Dispatcher<C> {
         self.set_pointer_capture(mode, if mode != PointerCaptureMode::Uncaptured { Some(token) } else { None });
     }
 
+    /// The input source took the capture away from the window (`disablePointerCaptureForcedLocked` for a reason the dispatcher cannot see
+    /// itself: the user's desktop moved the keyboard focus out of the window). Same as a focus change: the request is cancelled and the
+    /// window is told (`onPointerCaptureChange(false)`).
+    pub fn force_release_pointer_capture(&mut self, now: Nsecs) {
+        self.now = now;
+        self.disable_pointer_capture_forced();
+    }
+
     pub fn set_display_eligibility_for_pointer_capture(&mut self, display: DisplayId, eligible: bool) {
         self.pointer_capture_ineligible.retain(|d| *d != display);
         if !eligible {

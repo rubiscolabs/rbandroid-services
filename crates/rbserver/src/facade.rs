@@ -36,11 +36,14 @@ pub struct TableFace {
     handlers: HashMap<String, Handler>,
     seen: Mutex<std::collections::HashSet<u32>>,
     log: Arc<TraceLog>,
+    /// `Some(int answers)`: a hand-written handler that fails with a transport error (arguments it could not read) is answered with the
+    /// neutral value of the method's return type (or the listed int) instead of killing the client; logged once per method
+    fail_safe: Option<HashMap<String, i32>>,
 }
 
 impl TableFace {
     pub fn new(service: &str, descriptor: &str, log: Arc<TraceLog>) -> TableFace {
-        TableFace { service: service.into(), descriptor: descriptor.into(), methods: HashMap::new(), handlers: HashMap::new(), seen: Mutex::new(Default::default()), log }
+        TableFace { service: service.into(), descriptor: descriptor.into(), methods: HashMap::new(), handlers: HashMap::new(), seen: Mutex::new(Default::default()), log, fail_safe: None }
     }
 
     pub fn from_rbmisc(t: &'static ServiceTable, log: Arc<TraceLog>) -> TableFace {
@@ -71,6 +74,12 @@ impl TableFace {
     /// Answer method `name` with `h` (wins over the table).
     pub fn handle(mut self, name: &str, h: Handler) -> Self {
         self.handlers.insert(name.into(), h);
+        self
+    }
+
+    /// Fail safe handlers (see the field): `ints` are method name -> the int answered for it (the rest get the neutral value of their type).
+    pub fn fail_safe(mut self, ints: &[(&str, i32)]) -> Self {
+        self.fail_safe = Some(ints.iter().map(|(n, v)| (n.to_string(), *v)).collect());
         self
     }
 
@@ -180,6 +189,17 @@ impl Remotable for TableFace {
                 Err(e) => {
                     if let Status::Transport(t) = &e {
                         self.note(code, &m.name, &format!("handler failed: transport error {t} (bad arguments? check the AIDL signature)"), data);
+                        if let Some(ints) = &self.fail_safe {
+                            if !oneway {
+                                *reply = Parcel::new();
+                                reply.write_no_exception();
+                                match ints.get(&m.name) {
+                                    Some(v) => reply.write_i32(*v),
+                                    None => write_neutral(&m.ret, reply),
+                                }
+                            }
+                            return OK;
+                        }
                     }
                     e.into_reply(reply, oneway)
                 }

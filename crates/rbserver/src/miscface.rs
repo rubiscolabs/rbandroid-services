@@ -59,6 +59,11 @@ pub trait MiscEnv: Send + Sync {
     fn job_service(&self, _package: &str, _class: &str, _user_id: i32) -> Option<(i32, Option<String>)> {
         None
     }
+    /// True when `job_service` answers from the real package manager: `None` then means "no such service" (IllegalArgumentException
+    /// `Tried to schedule job for non-existent component`, oracle probe `job.schedule_missing_service`) instead of "assume the caller's own".
+    fn authoritative_packages(&self) -> bool {
+        false
+    }
 }
 
 pub struct DefaultMiscEnv;
@@ -97,6 +102,14 @@ impl MiscEnv for PermMiscEnv {
         let uid = self.pkgs.application_info(package, user_id).map(|a| a.uid)?;
         Some((uid, s.permission))
     }
+    fn authoritative_packages(&self) -> bool {
+        true
+    }
+}
+
+/// Told about the primary clip as APPS change it (not about the bridge's own writes, [`MiscSystem::set_clip_from_host`]).
+pub trait ClipObserver: Send + Sync {
+    fn changed(&self, clip: Option<&ClipData>, source_package: Option<&str>);
 }
 
 static ENV: OnceLock<Arc<dyn MiscEnv>> = OnceLock::new();
@@ -138,6 +151,12 @@ impl AlarmHost for Hosts {
     fn target_sdk(&self, package: &str, user_id: i32) -> i32 {
         self.0.target_sdk(package, user_id)
     }
+    /// `DeviceIdleController.isAppOnWhitelist(appId)`: the image's `allow-in-power-save` packages (Google Play services among them) are exempt from the exact-alarm
+    /// permission (`isExemptFromExactAlarmPermissionNoLock`): without it GMS's `setExact` throws `SecurityException: Caller com.google.android.gms needs to hold ...`.
+    fn is_app_on_power_save_allowlist(&self, app_id: i32) -> bool {
+        let sys = crate::effectglue::SYSTEM_POWER_SAVE_ALLOW.get().is_some_and(|(full, _)| full.iter().any(|p| self.0.package_uid(p, 0).is_some_and(|u| u % 100_000 == app_id)));
+        sys || crate::google::power_whitelist().iter().any(|p| self.0.package_uid(p, 0).is_some_and(|u| u % 100_000 == app_id))
+    }
 }
 impl ClipboardHost for Hosts {
     fn package_belongs_to_uid(&self, uid: i32, package: &str) -> bool {
@@ -154,6 +173,7 @@ impl JobHost for Hosts {
     fn service_info(&self, service: &JComponent, user_id: i32) -> Option<JobServiceInfo> {
         match self.0.job_service(&service.package, &service.class, user_id) {
             Some((uid, permission)) => Some(JobServiceInfo { uid, permission }),
+            None if self.0.authoritative_packages() => None,
             None => Some(JobServiceInfo { uid: self.current_uid(), permission: Some("android.permission.BIND_JOB_SERVICE".into()) }),
         }
     }
@@ -187,6 +207,12 @@ pub struct MiscSystem {
     alarm: Mutex<AlarmManagerCore>,
     clip: Mutex<ClipboardCore>,
     clips: Mutex<HashMap<u64, ClipData>>,
+    /// the desktop's clipboard bridge (`crate::deskglue`): told when an app sets / clears the clip
+    clip_observer: Mutex<Option<Arc<dyn ClipObserver>>>,
+    /// told when a role's holders changed (`roles.state` of the desktop bridges)
+    role_observer: Mutex<Option<Arc<dyn Fn(&str, &[String]) + Send + Sync>>>,
+    /// `ClipboardService.grantUriLocked`: the reader of a clip may read the URIs in it (`crate::bridgeglue`: the documents of the files provider)
+    clip_grant: Mutex<Option<Arc<dyn Fn(&ClipData, &str) + Send + Sync>>>,
     next_clip: Mutex<u64>,
     uimode: Mutex<UiModeCore>,
     locale: Mutex<LocaleCore>,
@@ -256,13 +282,23 @@ impl MiscSystem {
             start: Instant::now(),
             hosts: Hosts(env, identity.clone()),
             power: Mutex::new({
-                let mut p = PowerManagerCore::new(PowerConfig::default(), boottime_ms());
+                let mut cfg = PowerConfig::default();
+                // The shell owns the screen: unless Android's screen policy is believed in full (`RB_DEVICE_SCREEN=full`: Dim/Off are forwarded),
+                // its Dim/Off requests are dropped, so the stock 60 s `SCREEN_OFF_TIMEOUT` only made Android LIE (`isInteractive()` false, ACTION_SCREEN_OFF,
+                // "blocked_screen_off" in apps) ~60 s after every sandbox start while the shell's screen was on and the user was using an app.
+                if crate::devicehost::parse_screen_policy(std::env::var("RB_DEVICE_SCREEN").ok().as_deref()) != crate::devicehost::ScreenPolicy::Full {
+                    cfg.screen_off_timeout_setting = 24 * 60 * 60 * 1000;
+                }
+                let mut p = PowerManagerCore::new(cfg, boottime_ms());
                 p.set_system_ready(true);
                 p
             }),
             alarm: Mutex::new(AlarmManagerCore::new(AlarmConstants::default())),
             clip: Mutex::new(ClipboardCore::new(ClipboardConfig::default())),
             clips: Mutex::new(HashMap::new()),
+            clip_observer: Mutex::new(None),
+            role_observer: Mutex::new(None),
+            clip_grant: Mutex::new(None),
             next_clip: Mutex::new(1),
             uimode: Mutex::new(UiModeCore::new(UiModeConfig::default())),
             locale: Mutex::new(LocaleCore::new("en-US")),
@@ -283,6 +319,17 @@ impl MiscSystem {
                 // the Rubisco shell is the HOME role holder (package name from the host: RB_HOME_PACKAGE)
                 if let Some(home) = std::env::var("RB_HOME_PACKAGE").ok().filter(|v| !v.is_empty()) {
                     r.seed_holder("android.app.role.HOME", 0, &home);
+                }
+                // the default apps of the user (docs/core/desktop-bridges.md section 3): `roles.conf` / `roles.state`; `none` = nobody holds the role
+                let (roles, bad) = rbdesk::roles::Roles::load(&rbdesk::roles::Roles::dir_from_env());
+                for b in bad {
+                    eprintln!("rbserver: roles: refused line {b:?}");
+                }
+                for (role, holder) in roles.all() {
+                    match holder.package() {
+                        Some(p) => r.seed_holder(&role, 0, &p),
+                        None => r.seed_clear(&role, 0),
+                    }
                 }
                 r
             }),
@@ -320,6 +367,13 @@ impl MiscSystem {
     }
     pub fn power(&self) -> std::sync::MutexGuard<'_, PowerManagerCore> {
         self.power.lock().unwrap()
+    }
+    /// A touch / key reached an app window (`userActivityFromNative`): keeps the power core's screen timeout from running while the user is
+    /// using the phone (the input dispatcher's `PokeUserActivity` effect used to be dropped, so Android went to sleep under the user's finger).
+    pub fn user_activity_from_input(&self, event_type: i32) {
+        let now = self.now_ms();
+        self.power.lock().unwrap().user_activity_from_input(now, event_type);
+        self.pump();
     }
     pub fn thermal(&self) -> std::sync::MutexGuard<'_, ThermalCore> {
         self.thermal.lock().unwrap()
@@ -414,6 +468,15 @@ impl MiscSystem {
         }
         let clip = self.clip.lock().unwrap().take_effects();
         for e in clip {
+            if let ClipboardEffect::Cleared { auto: true, .. } = &e {
+                self.clip_changed(None, None);
+            }
+            if let ClipboardEffect::GrantClipUris { clip, target_package, .. } = &e {
+                let (data, f) = (self.clips.lock().unwrap().get(clip).cloned(), self.clip_grant.lock().unwrap().clone());
+                if let (Some(d), Some(f)) = (data, f) {
+                    f(&d, target_package);
+                }
+            }
             if let ClipboardEffect::NotifyListener { listener, .. } = e {
                 if let Some(b) = self.binder_of(listener) {
                     let mut d = Parcel::new();
@@ -449,7 +512,12 @@ impl MiscSystem {
                         let _ = b.transact(1, &d, FLAG_ONEWAY);
                     }
                 }
-                RoleEffect::HoldersApplied { .. } => {} // the package manager's preferred activities: the shell resolves HOME itself
+                RoleEffect::HoldersApplied { role, holders, .. } => {
+                    // the package manager reads the BROWSER / HOME holders from the role core itself (`RoleSource`); the desktop bridges persist them
+                    if let Some(o) = self.role_observer.lock().unwrap().clone() {
+                        o(&role, &holders);
+                    }
+                }
             }
         }
         self.pump_jobs();
@@ -516,6 +584,85 @@ impl MiscSystem {
         }
     }
 
+    pub fn set_clip_observer(&self, o: Arc<dyn ClipObserver>) {
+        *self.clip_observer.lock().unwrap() = Some(o);
+    }
+
+    pub fn set_clip_grant(&self, f: Arc<dyn Fn(&ClipData, &str) + Send + Sync>) {
+        *self.clip_grant.lock().unwrap() = Some(f);
+    }
+
+    pub fn set_role_observer(&self, o: Arc<dyn Fn(&str, &[String]) + Send + Sync>) {
+        *self.role_observer.lock().unwrap() = Some(o);
+    }
+
+    fn clip_changed(&self, clip: Option<&ClipData>, source: Option<&str>) {
+        let o = self.clip_observer.lock().unwrap().clone();
+        if let Some(o) = o {
+            o.changed(clip, source);
+        }
+    }
+
+    /// A clip from the host (the clipboard bridge: another Wayland client copied): the primary clip, set as the system. Android readers
+    /// are subject to the usual rules (focus, IME). The observer is NOT told: it is not an app's clip.
+    pub fn set_clip_from_host(&self, clip: ClipData) -> Result<(), String> {
+        let (c, now) = (MCaller { uid: 1000, pid: std::process::id() as i32 }, self.now_ms());
+        let cref = self.put_clip(clip);
+        let res = self.clip.lock().unwrap().set_primary_clip(&self.hosts, c, now, Some(cref), "android", 0, 0);
+        self.pump();
+        res.map_err(|e| e.message)
+    }
+
+    pub fn clear_clip_from_host(&self) {
+        let (c, now) = (MCaller { uid: 1000, pid: std::process::id() as i32 }, self.now_ms());
+        let _ = self.clip.lock().unwrap().clear_primary_clip(&self.hosts, c, now, "android", 0, 0);
+        self.pump();
+    }
+
+    /// The host's light/dark choice (`crate::themeglue`): the same as `cmd uimode night yes|no` run as the system, so the global
+    /// configuration's `UI_MODE_NIGHT_*` follows and every running app gets its configuration change (and `AppCompat` / WebView
+    /// `prefers-color-scheme` / `Configuration.uiMode` read it). A no-op where the mode already is that.
+    pub fn set_night_mode_from_host(&self, night: bool, resend: bool) {
+        let c = MCaller { uid: 1000, pid: std::process::id() as i32 };
+        let mode = if night { rbmisc::uimode::MODE_NIGHT_YES } else { rbmisc::uimode::MODE_NIGHT_NO };
+        let r = {
+            let mut u = self.uimode.lock().unwrap();
+            let r = u.set_night_mode(&self.hosts, c, mode);
+            if resend {
+                u.resend_configuration();
+            }
+            r
+        };
+        match r {
+            Ok(()) => self.pump(),
+            Err(_) => (self.log)("set_night_mode_from_host refused"),
+        }
+    }
+
+    /// The shell's "Default apps" choice: `Some(package)` makes it the holder of `role`, `None` clears the holders (the observer persists it).
+    pub fn set_role_holder_from_host(&self, role: &str, package: Option<&str>) -> Result<(), String> {
+        let c = MCaller { uid: 1000, pid: std::process::id() as i32 };
+        let r = {
+            let mut g = self.role.lock().unwrap();
+            match package {
+                Some(p) => g.add_role_holder_as_user(&self.hosts, c, role, p, 0, 0, None),
+                None => g.clear_role_holders_as_user(&self.hosts, c, role, 0, 0, None),
+            }
+        };
+        self.pump();
+        r.map_err(|e| e.message)
+    }
+
+    pub fn role_available(&self, role: &str) -> bool {
+        self.role.lock().unwrap().is_role_available(role)
+    }
+
+    /// The holders of a role (system view, no permission check).
+    pub fn role_holders(&self, role: &str, user: i32) -> Vec<String> {
+        let c = MCaller { uid: 1000, pid: std::process::id() as i32 };
+        self.role.lock().unwrap().get_role_holders_as_user(&self.hosts, c, role, user).unwrap_or_default()
+    }
+
     fn put_clip(&self, clip: ClipData) -> ClipRef {
         let id = {
             let mut n = self.next_clip.lock().unwrap();
@@ -549,6 +696,20 @@ where
 }
 
 /// `WorkSource.writeToParcel`: `mNum`, `int[] mUids`, `String[] mNames`, chains (`-1` or count + `writeParcelable` each).
+/// The `IWakeLockCallback`s of the held wake locks (by lock id).
+fn wake_callbacks() -> &'static Mutex<HashMap<u64, SpIBinder>> {
+    static M: std::sync::OnceLock<Mutex<HashMap<u64, SpIBinder>>> = std::sync::OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// `IWakeLockCallback.onStateChanged(boolean enabled)` (oneway, code 1).
+fn wake_callback_state(cb: &SpIBinder, enabled: bool) {
+    let mut d = Parcel::new();
+    d.write_interface_token("android.os.IWakeLockCallback");
+    d.write_bool(enabled);
+    let _ = cb.transact(1, &d, rbbinder::FLAG_ONEWAY);
+}
+
 fn read_work_source(a: &mut Args) -> R<Option<WorkSource>> {
     if a.i32()? == 0 {
         return Ok(None); // null typed object
@@ -591,6 +752,8 @@ fn power_handlers(sys: &Arc<MiscSystem>) -> Vec<(&'static str, Handler)> {
         let ws = read_work_source(a)?;
         let history_tag = a.string()?;
         let display_id = a.i32()?;
+        // Android 16: `in IWakeLockCallback callback` follows: told (`Notifier.onWakeLockAcquired` / `onWakeLockReleased`) when the lock is acquired and released
+        let callback = a.binder().ok().flatten();
         let c = s.caller();
         let lock_id = lock.as_ref().map(|b| s.id_of(b, Some(Kind::WakeLock)));
         let mut req = AcquireRequest::new(lock_id.unwrap_or(0), flags, tag.as_deref().unwrap_or(""), pkg.as_deref().unwrap_or(""));
@@ -604,6 +767,10 @@ fn power_handlers(sys: &Arc<MiscSystem>) -> Vec<(&'static str, Handler)> {
         let res = s.power.lock().unwrap().acquire_wake_lock(&s.hosts, c, now, req);
         s.pump();
         res.map_err(jex)?;
+        if let (Some(cb), Some(id)) = (callback, lock_id) {
+            wake_callback_state(&cb, true);
+            wake_callbacks().lock().unwrap().insert(id, cb);
+        }
         r_void(r)
     });
     add!("acquireWakeLockWithUid", |s, a, r| {
@@ -633,6 +800,9 @@ fn power_handlers(sys: &Arc<MiscSystem>) -> Vec<(&'static str, Handler)> {
             let now = s.now_ms();
             s.power.lock().unwrap().release_wake_lock(now, id, flags);
             s.pump();
+            if let Some(cb) = wake_callbacks().lock().unwrap().remove(&id) {
+                wake_callback_state(&cb, false);
+            }
         }
         r_void(r)
     });
@@ -837,10 +1007,12 @@ fn clipboard_handlers(sys: &Arc<MiscSystem>) -> Vec<(&'static str, Handler)> {
         let clip = read_clip(a)?;
         let (pkg, _tag, user, device) = (a.str()?, a.string()?, a.i32()?, a.i32()?);
         let (c, now) = (s.caller(), s.now_ms());
+        let observed = clip.clone();
         let cref = clip.map(|c| s.put_clip(c));
         let res = s.clip.lock().unwrap().set_primary_clip(&s.hosts, c, now, cref, &pkg, user, device);
         s.pump();
         res.map_err(jex)?;
+        s.clip_changed(observed.as_ref(), Some(&pkg));
         r_void(r)
     });
     add!("clearPrimaryClip", |s, a, r| {
@@ -848,6 +1020,7 @@ fn clipboard_handlers(sys: &Arc<MiscSystem>) -> Vec<(&'static str, Handler)> {
         let (c, now) = (s.caller(), s.now_ms());
         s.clip.lock().unwrap().clear_primary_clip(&s.hosts, c, now, &pkg, user, device).map_err(jex)?;
         s.pump();
+        s.clip_changed(None, Some(&pkg));
         r_void(r)
     });
     add!("getPrimaryClip", |s, a, r| {
@@ -863,7 +1036,9 @@ fn clipboard_handlers(sys: &Arc<MiscSystem>) -> Vec<(&'static str, Handler)> {
         let c = s.caller();
         let d = s.clip.lock().unwrap().get_primary_clip_description(&s.hosts, c, &pkg, user, device).map_err(jex)?;
         let w = d.map(|d| {
-            let mut w = WClipDescription::new(d.label.as_deref(), &d.mime_types.iter().map(String::as_str).collect::<Vec<_>>());
+            // the description of the stored clip: it has the extras (`EXTRA_IS_SENSITIVE`, classification...) the core does not model
+            let stored = s.clip.lock().unwrap().primary_clip_id(user).and_then(|id| s.clips.lock().unwrap().get(&id).map(|c| c.description.clone()));
+            let mut w = stored.unwrap_or_else(|| WClipDescription::new(d.label.as_deref(), &d.mime_types.iter().map(String::as_str).collect::<Vec<_>>()));
             w.label = d.label.clone();
             w.timestamp = d.timestamp;
             w
@@ -1425,6 +1600,13 @@ impl MiscSystem {
     /// `deviceidle.xml` content: the packages of the user power-save allowlist (what `IdleEffect::Persist` asks to save).
     pub fn user_power_whitelist(&self) -> Vec<String> {
         self.idle.lock().unwrap().get_user_power_whitelist(&self.hosts, MCaller { uid: 1000, pid: 0 })
+    }
+    /// Boot: the system allowlists of the image's sysconfig (`allow-in-power-save`, `allow-in-power-save-except-idle`).
+    pub fn seed_power_whitelist(&self, full: &[String], except_idle: &[String]) {
+        let f: Vec<&str> = full.iter().map(String::as_str).collect();
+        let e: Vec<&str> = except_idle.iter().map(String::as_str).collect();
+        self.idle.lock().unwrap().seed_system(&self.hosts, &f, &e);
+        self.pump();
     }
     /// Boot: re-adds the persisted user allowlist (unknown packages are skipped by the core, like `readConfigFileLocked`).
     pub fn restore_user_power_whitelist(&self, names: &[String]) {

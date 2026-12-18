@@ -32,6 +32,12 @@ fn universe() -> Vec<ActivityInfo> {
         v.push(c);
         v.push(with_flags(mk("Excluded"), info_flags::EXCLUDE_FROM_RECENTS));
         v.push(with_flags(mk("Rwp"), info_flags::RESUME_WHILE_PAUSING));
+        // picture-in-picture capable: one that handles the size changes itself, one that is relaunched by them
+        let mut pip = mk("Pip");
+        pip.flags |= info_flags::SUPPORTS_PICTURE_IN_PICTURE;
+        pip.config_changes = config_bits::SCREEN_SIZE | config_bits::SMALLEST_SCREEN_SIZE | config_bits::ORIENTATION | config_bits::SCREEN_LAYOUT;
+        v.push(pip);
+        v.push(with_flags(mk("PipRelaunch"), info_flags::SUPPORTS_PICTURE_IN_PICTURE));
     }
     v
 }
@@ -179,8 +185,74 @@ impl Fuzz {
     }
 
     fn step(&mut self) {
-        let op = self.rng.below(24);
+        let op = self.rng.below(31);
         match op {
+            24 | 25 => {
+                // enter PiP from an activity (any: most are refused), sometimes with auto-enter on
+                if let Some(a) = self.pick_act() {
+                    let mut p = PictureInPictureParams::default();
+                    if self.rng.chance(40) {
+                        p.auto_enter_enabled = Some(true);
+                    }
+                    if self.rng.chance(50) {
+                        p.aspect_ratio = Some(Rational::new(1 + self.rng.below(5) as i32, 1 + self.rng.below(5) as i32));
+                    }
+                    let _ = self.h.tm.enter_picture_in_picture_mode(a, p);
+                    self.h.pump();
+                }
+            }
+            26 => {
+                if let Some(a) = self.pick_act() {
+                    let mut p = PictureInPictureParams::default();
+                    p.auto_enter_enabled = Some(self.rng.chance(50));
+                    p.title = Some("t".into());
+                    if self.rng.chance(30) {
+                        p.aspect_ratio = Some(Rational::new(1 + self.rng.below(4) as i32, 1 + self.rng.below(4) as i32));
+                    }
+                    let _ = self.h.tm.set_picture_in_picture_params(a, p);
+                    self.h.pump();
+                }
+            }
+            27 => {
+                if let Some(t) = self.h.tm.pinned_task() {
+                    if self.rng.chance(50) {
+                        self.h.tm.pip_expand(t);
+                    } else {
+                        self.h.tm.pip_close(t);
+                    }
+                    self.h.pump();
+                }
+            }
+            28 => {
+                if let Some(t) = self.h.tm.pinned_task() {
+                    match self.rng.below(3) {
+                        0 => {
+                            self.h.tm.pip_set_stashed(t, self.rng.chance(50));
+                        }
+                        1 => {
+                            let x = self.rng.below(500) as i32;
+                            self.h.tm.pip_set_bounds(t, [x, x, x + 200 + self.rng.below(300) as i32, x + 150 + self.rng.below(300) as i32]);
+                        }
+                        _ => self.h.tm.on_pip_ui_state_changed(self.rng.chance(50), self.rng.chance(50)),
+                    }
+                    self.h.pump();
+                }
+            }
+            29 => {
+                if let Some(a) = self.pick_act() {
+                    self.h.tm.request_picture_in_picture_mode(a);
+                    self.h.pump();
+                }
+            }
+            30 => {
+                // launch into PiP from an activity
+                if let Some(src) = self.pick_act() {
+                    let i = self.pick_info();
+                    let mut req = StartRequest::new(self.h.caller_of(src), Intent::for_component(i.component.clone()), i).from_activity(src);
+                    req.options.launch_into_pip = Some(PictureInPictureParams { is_launch_into_pip: Some(true), ..Default::default() });
+                    self.h.start(req);
+                }
+            }
             0 | 1 => {
                 let i = self.pick_info();
                 self.h.shell_launch(&i);
@@ -321,6 +393,17 @@ impl Fuzz {
             let acts = tm.task_activities(tid);
             let visible = tm.task_is_visible(tid);
             let top = tm.top_activity(tid);
+            if tm.task_in_pip(tid) {
+                // the pinned task: visible, its top paused (never resumed, never stopped while visible)
+                if let Some(top) = top {
+                    let st = tm.activity_state(top).unwrap();
+                    assert_ne!(st, ActivityState::Resumed, "pinned top {top:?} resumed");
+                    if visible {
+                        assert!(tm.activity_visible_requested(top), "pinned top {top:?} not visible");
+                    }
+                }
+                continue;
+            }
             for a in &acts {
                 let st = tm.activity_state(*a).unwrap();
                 assert!(!matches!(st, ActivityState::Pausing | ActivityState::Destroying), "stuck {st:?} {a:?}");
@@ -415,7 +498,7 @@ fn fuzz_exercises_the_interesting_paths() {
     for k in [
         "launch#(resume)", "launch#(pause)", "resume#", "pause#", "pause#(fin)", "stop#", "start#", "destroy#(fin)",
         "destroy#", "intent#", "result#", "config#", "relaunch#", "top#+", "top#-", "proc:com.p", "task+", "task-",
-        "front:", "back:", "reqfinish#",
+        "front:", "back:", "reqfinish#", "pip+", "pip-", "pipreq#", "pipui#",
     ] {
         assert!(total.get(k).copied().unwrap_or(0) > 0, "the fuzzer never produced {k}: {total:?}");
     }

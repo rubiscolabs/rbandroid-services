@@ -304,6 +304,15 @@ impl PackageManager {
                 }
             }
         }
+        // `requiredSplitTypes`: an app bundle's base names the kinds of split it cannot run without (`base__abi`); some split must provide each
+        let provided: Vec<&str> = pkg.splits().flat_map(|s| s.split_types.iter().map(|t| t.as_str())).collect();
+        for apk in pkg.apks.iter() {
+            for need in &apk.required_split_types {
+                if !provided.contains(&need.as_str()) {
+                    return Err(Fail::new(INSTALL_FAILED_MISSING_SPLIT, format!("Missing split for {}: required split type {need} is not provided by any split", pkg.package_name)));
+                }
+            }
+        }
         if base.is_split_required && pkg.apks.len() <= 1 {
             return Err(Fail::new(INSTALL_FAILED_MISSING_SPLIT, format!("Missing split for {}", pkg.package_name)));
         }
@@ -788,7 +797,7 @@ impl PackageManager {
             let target_user = if p.user_id == USER_ALL || p.install_flags & INSTALL_ALL_USERS != 0 { self.all_users().first().copied().unwrap_or(USER_SYSTEM) } else { self.users_for(p.user_id).first().copied().unwrap_or(USER_SYSTEM) };
             let uid_hint = make_uid(target_user, app_id_hint);
             for isa in isas {
-                let req = DexoptRequest { package: name.clone(), uid: uid_hint, target_sdk: pkg.target_sdk, code_paths: pkg.apks.iter().map(|a| rebase(&a.path, &p.code_path, &final_dir)).collect(), isa, compiler_filter: "speed-profile".into(), reason: "install".into() };
+                let req = DexoptRequest { package: name.clone(), uid: uid_hint, target_sdk: pkg.target_sdk, code_paths: pkg.apks.iter().filter(|a| a.split_name.is_none() || a.has_code).map(|a| rebase(&a.path, &p.code_path, &final_dir)).collect(), isa, compiler_filter: "speed-profile".into(), reason: "install".into() };
                 if let Err(e) = self.host.dexopt(&req) {
                     cleanup(self);
                     return Err(fail(Fail::new(INSTALL_FAILED_DEXOPT, format!("Dexopt failed for {name}: {}", e.message))));

@@ -34,6 +34,8 @@ pub struct PaConnection {
     ignore_tags: HashSet<u32>,
     pub chans: HashMap<u32, ChanState>,
     pub client_index: Option<u32>,
+    /// `SUBSCRIBE_EVENT`s received: (event = facility | type, index)
+    pub events: VecDeque<(u32, u32)>,
 }
 
 /// The cookie file search of `pa_client_conf_load_cookie`: `$PULSE_COOKIE`, `$XDG_CONFIG_HOME/pulse/cookie`,
@@ -151,6 +153,7 @@ impl PaConnection {
             ignore_tags: HashSet::new(),
             chans: HashMap::new(),
             client_index: None,
+            events: VecDeque::new(),
         };
         let cookie = load_cookie(cookie_path);
         let tag = c.new_tag();
@@ -274,7 +277,12 @@ impl PaConnection {
                     c.suspended = s;
                 }
             }
-            // moved, buffer attribute changes, stream events, subscription events...: nothing to do for us
+            COMMAND_SUBSCRIBE_EVENT => {
+                let ev = r.u32()?;
+                let idx = r.u32()?;
+                self.events.push_back((ev, idx));
+            }
+            // moved, buffer attribute changes, stream events...: nothing to do for us
             _ => {}
         }
         Ok(())

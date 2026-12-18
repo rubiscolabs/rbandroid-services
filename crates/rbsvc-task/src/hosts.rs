@@ -106,6 +106,11 @@ pub trait ProcessStarter: Send + Sync {
 pub trait WmHooks: Send + Sync {
     /// A record joined the hierarchy (`new ActivityRecord` / `addAppToken`).
     fn activity_added(&self, token: &SpIBinder, id: ActivityToken, task: TaskId, component: &ComponentName);
+    /// The activity needs a starting window (splash screen) until its first window has drawn (`ActivityRecord.showStartingWindow`):
+    /// right after [`WmHooks::activity_added`] of the same record, when it opens a task and/or its process is not running. Default: none.
+    fn starting_window(&self, token: &SpIBinder, id: ActivityToken, task: TaskId, component: &ComponentName, new_task: bool, process_running: bool) {
+        let _ = (token, id, task, component, new_task, process_running);
+    }
     /// A record left it for good.
     fn activity_removed(&self, token: &SpIBinder, id: ActivityToken, task: TaskId);
     /// `ActivityRecord.reparent`: move its windows to another task.
@@ -114,11 +119,17 @@ pub trait WmHooks: Send + Sync {
     fn window_visibility(&self, token: &SpIBinder, id: ActivityToken, visible: bool);
 }
 
-pub use rbshell_api::ShellTasks;
+pub use rbshell_api::{PipAction, PipIcon, PipWindow, ShellTasks};
 
 /// `ActivityTaskManagerService.checkPermission`: answered by the permission service.
 pub trait PermissionChecker: Send + Sync {
     fn check_permission(&self, permission: &str, pid: Pid, uid: Uid) -> bool;
+
+    /// `ActivityRecord.checkEnterPictureInPictureAppOpsState`: `OP_PICTURE_IN_PICTURE` is `MODE_ALLOWED` for the package (the op's
+    /// default mode is allowed; the user can turn it off in the Settings' "Picture-in-picture" page). Default: allowed.
+    fn check_pip_app_op(&self, _uid: Uid, _package: &str) -> bool {
+        true
+    }
 }
 
 /// Grants everything except `START_ANY_ACTIVITY` (the same default as `rbtask::AllowAll`), so the

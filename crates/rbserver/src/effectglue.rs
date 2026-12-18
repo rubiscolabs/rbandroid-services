@@ -40,6 +40,9 @@ use crate::miscface::MiscSystem;
 // ================================================================================================================
 
 /// Every effect of one `MiscSystem::pump` round that is not an app callback of the misc faces themselves.
+/// `SystemConfig` allow-in-power-save lists of the image (full, except idle), set once by `system.rs` when the permission configuration is read.
+pub static SYSTEM_POWER_SAVE_ALLOW: std::sync::OnceLock<(Vec<String>, Vec<String>)> = std::sync::OnceLock::new();
+
 #[derive(Default, Debug)]
 pub struct HostEffects {
     pub power: Vec<PowerEffect>,
@@ -84,12 +87,25 @@ pub trait ConfigSink: Send + Sync {
     fn ui_mode_changed(&self, ui_mode: i32);
 }
 
+/// Told every time the global ui mode changes (the desktop windows' title bars follow the night mode): set once by `system.rs`.
+pub static UI_MODE_OBSERVER: std::sync::OnceLock<Arc<dyn Fn(i32) + Send + Sync>> = std::sync::OnceLock::new();
+
+/// The night bits (`UI_MODE_NIGHT_*`, 0 = not decided yet) of the global configuration as of the last [`ConfigSink::ui_mode_changed`]:
+/// what `bindApplication` hands a starting process as the system configuration (`crate::amglue::BootInfo::configuration`), so a process
+/// that starts after the mode changed (or after boot with a dark host) does not begin in light and wait for a configuration change.
+pub static UI_MODE_NIGHT_BITS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
 impl ConfigSink for rbsvc_task::TaskService {
     fn ui_mode_changed(&self, ui_mode: i32) {
+        UI_MODE_NIGHT_BITS.store(ui_mode & rbabi_app::UI_MODE_NIGHT_MASK, std::sync::atomic::Ordering::SeqCst);
+        if let Some(f) = UI_MODE_OBSERVER.get() {
+            f(ui_mode);
+        }
         // `config_from_wire` takes the night bits (and the locale / font scale / density when set); the rest stays
         let mut c = rbabi_app::Configuration::default();
         c.ui_mode = ui_mode;
         self.update_configuration(&c);
+        eprintln!("rbserver: effects: night: ui_mode {ui_mode:#x} -> the tasks' default configuration has uiMode {:#x}", self.task_config(None).ui_mode);
     }
 }
 
@@ -325,6 +341,9 @@ impl EffectGlue {
 
     /// Persisted state back into the cores: `Settings.Secure.UI_NIGHT_MODE` (+ custom type and times), `deviceidle.xml`.
     pub fn restore(&self, sys: &Arc<MiscSystem>) {
+        if let Some((full, except_idle)) = SYSTEM_POWER_SAVE_ALLOW.get() {
+            sys.seed_power_whitelist(full, except_idle);
+        }
         if let Some(t) = self.d.store.get("uimode") {
             let f: Vec<i64> = t.split_whitespace().filter_map(parse_i64).collect();
             // user mode custom_type start_us end_us (PersistNightMode / PersistCustomTime rewrite the whole line)
@@ -334,11 +353,15 @@ impl EffectGlue {
                 sys.pump();
             }
         }
-        if let Some(t) = self.d.store.get("deviceidle") {
-            let names: Vec<String> = t.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
-            if !names.is_empty() {
-                sys.restore_user_power_whitelist(&names);
+        let mut names: Vec<String> = self.d.store.get("deviceidle").map(|t| t.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect()).unwrap_or_default();
+        // Rubisco: microG's push connection is exempt from battery optimisation (docs/GOOGLE.md 5)
+        for p in crate::google::power_whitelist() {
+            if !names.contains(&p) {
+                names.push(p);
             }
+        }
+        if !names.is_empty() {
+            sys.restore_user_power_whitelist(&names);
         }
     }
 
@@ -898,7 +921,9 @@ mod tests {
         let w = world();
         let caller = rbmisc::common::Caller { uid: 1000, pid: 1 };
         let host = DefaultHost;
-        w.sys.power().go_to_sleep(&host, caller, 1_000, 1_000, 0, 0).unwrap();
+        // the clock of the power core is `SystemClock.elapsedRealtime()` (CLOCK_BOOTTIME): events carry times of that clock
+        let t = w.sys.now_ms();
+        w.sys.power().go_to_sleep(&host, caller, t + 1_000, t + 1_000, 0, 0).unwrap();
         w.sys.pump();
         assert!(w.calls().contains(&"screen Off".to_string()), "{:?}", w.calls());
         assert!(w.calls().contains(&"interactive false".to_string()));
@@ -906,7 +931,7 @@ mod tests {
         assert_eq!(off.len(), 1, "{:?}", w.actions());
         assert!(off[0].intent.flags & bf::FLAG_RECEIVER_REGISTERED_ONLY != 0 && off[0].intent.flags & bf::FLAG_RECEIVER_FOREGROUND != 0);
         w.clear();
-        w.sys.power().wake_up(&host, caller, 2_000, 2_000, 0, Some("test"), None).unwrap();
+        w.sys.power().wake_up(&host, caller, t + 2_000, t + 2_000, 0, Some("test"), None).unwrap();
         w.sys.pump();
         assert!(w.calls().contains(&"screen On".to_string()), "{:?}", w.calls());
         assert_eq!(w.sent("android.intent.action.SCREEN_ON").len(), 1);

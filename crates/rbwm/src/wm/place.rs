@@ -128,26 +128,83 @@ impl WindowManager {
                 }
             }
         }
-        // Layer visibility.
+        self.report_activity_drawn();
+        self.release_closing();
+        // Layer visibility. What becomes visible goes out before what hides, so that a replaced window is never hidden by a
+        // commit that does not show its replacement yet.
         let mut order: Vec<(bool, u64, WindowId)> = self.windows.values().map(|w| (w.parent.is_some(), w.add_seq, w.id)).collect();
         order.sort();
+        let mut changes: Vec<(bool, WindowId, LayerId)> = vec![];
         for (_, _, id) in order {
             let w = &self.windows[&id];
             let Some(layer) = w.layer else { continue };
             let parent_ok = w.parent.and_then(|p| self.windows.get(&p)).is_none_or(|p| p.layer_shown);
             let desired = w.shown_once
-                && w.view_visibility == VIEW_VISIBLE
+                && (w.view_visibility == VIEW_VISIBLE || w.exiting)
                 && w.policy_visible
                 && !w.permanently_hidden
-                && self.token_visible_requested(w)
+                && self.token_shown(w)
                 && self.task_visible(w)
                 && (parent_ok || w.parent.is_none());
             if desired != w.layer_shown {
                 self.windows.get_mut(&id).unwrap().layer_shown = desired;
-                self.emit(Effect::SetLayerVisible { layer, window: id, visible: desired });
+                changes.push((desired, id, layer));
             }
         }
-        self.report_activity_drawn();
+        changes.sort_by_key(|(visible, _, _)| !*visible);
+        for (visible, id, layer) in changes {
+            if wm_trace_on() {
+                let w = &self.windows[&id];
+                eprintln!("rbwm: layer {layer:?} of {id:?} {}: shown_once {} view_visibility {} policy_visible {} permanently_hidden {} token_shown {} (requested {})", if visible { "shown" } else { "HIDDEN" }, w.shown_once, w.view_visibility, w.policy_visible, w.permanently_hidden, self.token_shown(w), self.token_visible_requested(w));
+            }
+            self.emit(Effect::SetLayerVisible { layer, window: id, visible });
+        }
+        self.release_lingering();
+        // windows the client hid while their activity's hide was held: now they go (after the replacement was shown above)
+        for id in std::mem::take(&mut self.exit_pending) {
+            if self.windows.get(&id).is_some_and(|w| w.exiting && !self.tokens.get(&w.token).and_then(|t| t.activity.as_ref()).is_some_and(|a| a.closing)) {
+                self.destroy_surface(id);
+            }
+        }
+        // the splash of an activity that has drawn goes AFTER its window was shown: never an empty frame between the two
+        for t in std::mem::take(&mut self.starting_drawn) {
+            self.remove_starting(t, StartingRemoval::Drawn);
+        }
+    }
+
+    /// A removed window's layer goes once its activity's new window is shown (it came out of the pass above: the show first, then this
+    /// destroy), or when the activity is gone or hidden for good.
+    fn release_lingering(&mut self) {
+        if self.lingering.is_empty() {
+            return;
+        }
+        let all = std::mem::take(&mut self.lingering);
+        for l in all {
+            let replaced = self.tokens.get(&l.token).is_some_and(|t| t.windows.iter().filter_map(|w| self.windows.get(w)).any(|w| w.layer.is_some() && w.layer_shown && w.parent.is_none() && w.attrs.is_app_window() && w.attrs.type_ != wtype::TYPE_APPLICATION_STARTING));
+            let hidden = self.tokens.get(&l.token).and_then(|t| t.activity.as_ref()).is_none_or(|a| !a.visible_requested && !a.closing);
+            if replaced || hidden {
+                self.destroy_lingering(l);
+            } else {
+                self.lingering.push(l);
+            }
+        }
+    }
+
+    pub(crate) fn destroy_lingering(&mut self, l: Lingering) {
+        self.emit(Effect::SetLayerVisible { layer: l.layer, window: l.window, visible: false });
+        self.emit(Effect::DestroyLayer { layer: l.layer, window: l.window });
+    }
+
+    /// The hide of an activity that was replaced goes out when the replacement has drawn (`AppTransitionController`: the closing apps
+    /// are committed when the opening windows are drawn), or at once when nothing in its task is waiting to draw.
+    fn release_closing(&mut self) {
+        let closing: Vec<(TokenId, TaskId)> = self.tokens.iter().filter_map(|(id, t)| t.activity.as_ref().filter(|a| a.closing).map(|a| (*id, a.task))).collect();
+        for (token, task) in closing {
+            let waiting = self.tokens.iter().any(|(id, t)| *id != token && t.activity.as_ref().is_some_and(|a| a.task == task && a.visible_requested && !a.drawn_reported));
+            if !waiting {
+                self.commit_closing(token);
+            }
+        }
     }
 
     fn task_visible(&self, _w: &Window) -> bool {
@@ -171,6 +228,13 @@ impl WindowManager {
             let task = tk.activity.as_ref().map(|a| a.task);
             self.tokens.get_mut(&t).unwrap().activity.as_mut().unwrap().drawn_reported = true;
             self.emit(Effect::ActivityDrawn { token: t, task });
+            // the starting window goes once the real one is shown (end of `commit_drawing`). The splash is the task's: when ANY activity of the
+            // task has drawn, the one that holds it goes, whether it is the one that drew or a trampoline that never will (Luanti's `MainActivity`
+            // starts `GameActivity` and finishes: its splash must not outlive the first real picture of the task, nor leave before it)
+            if let Some(task) = task {
+                let holders: Vec<TokenId> = self.tokens.iter().filter(|(_, k)| k.activity.as_ref().is_some_and(|a| a.task == task && a.splash)).map(|(id, _)| *id).collect();
+                self.starting_drawn.extend(holders);
+            }
         }
     }
 

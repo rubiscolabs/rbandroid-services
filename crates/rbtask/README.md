@@ -1,7 +1,7 @@
 # rbtask
 
 Functional core of Android's `ActivityTaskManager` for Rubisco (tasks, back stack, launch modes, results, lifecycle, recents).
-Design, effect list and the binder methods the adapter must answer: `docs/core/rbtask.md`. Test with `cargo test -p rbtask`.
+Design, effect list and the binder methods the adapter must answer: the old design note `docs/core/rbtask.md` (removed from the tree, in git history). Test with `cargo test -p rbtask`.
 
 ## Deliberately different
 
@@ -48,3 +48,10 @@ Design, effect list and the binder methods the adapter must answer: `docs/core/r
 * Whether `ActivityRecord.handleAppDied` should keep a visible `RESUMED` activity that never reported resumed (`mHaveState` is still true):
   followed the code (it is kept and restarted).
 * `START_*` numeric values are taken from `ActivityManager.java` constants (`-100 + n` for errors).
+
+
+## Picture-in-picture (added)
+
+See the picture-in-picture modules (`src/pip.rs`, `src/pipmode.rs`) and the old `docs/core/rbtask.md` (git history). Deliberately different: no transitions / animations; `isPip2ExperimentEnabled` is not read (same observable rules); an activity started from the PiP activity stays in the pinned task;
+`isDisablePip` and VR mode are not modelled; `Policy::check_pip_app_op` stands for `OP_PICTURE_IN_PICTURE`; the 3 s window of `disallowEnterPictureInPictureWhileLaunching` replaces Android's "inside the same launch". UNVERIFIED: device specific
+`config_pictureInPicture*` values (AOSP defaults used), PipBoundsAlgorithm's saved position / IME avoidance (corner only).

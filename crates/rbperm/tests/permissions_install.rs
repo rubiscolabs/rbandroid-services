@@ -489,6 +489,18 @@ fn oem_permission_needs_explicit_oem_allowlist() {
 // ---------------------------------------------------------------- protection flags
 
 #[test]
+fn manage_documents_goes_to_the_file_picker_whatever_its_signature() {
+    // MANAGE_DOCUMENTS is `signature|role`: the image's file picker (DocumentsUIGoogle) is signed with its own key, not the platform's
+    let mut w = world();
+    w.rb.perms.set_known_packages(KnownPackage::Documenter, &["com.google.android.documentsui"]);
+    for (n, id) in [("com.google.android.documentsui", 1), ("com.other", 2)] {
+        w.install(app(n, 10_100 + id, 34, &["android.permission.MANAGE_DOCUMENTS"]).signed(&format!("sig:{n}")));
+    }
+    assert!(w.granted("com.google.android.documentsui", "android.permission.MANAGE_DOCUMENTS"));
+    assert!(!w.granted("com.other", "android.permission.MANAGE_DOCUMENTS"), "only the picker");
+}
+
+#[test]
 fn pre23_permission_for_legacy_apps_only() {
     let mut w = world();
     w.install(app("com.legacy", APP1, 22, &["android.permission.PRE23"]));

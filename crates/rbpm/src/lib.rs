@@ -20,6 +20,7 @@ pub mod libcompat;
 pub mod misc;
 pub mod model;
 pub mod pm;
+pub mod policy;
 pub mod query;
 pub mod resolve;
 pub mod scan;

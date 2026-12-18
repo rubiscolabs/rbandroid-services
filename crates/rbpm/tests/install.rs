@@ -614,6 +614,30 @@ fn required_split_missing() {
     assert!(e.install_with(&base, &[cfg], |_| {}).ok());
 }
 
+/// An app bundle's base (`requiredSplitTypes="base__abi"`, like Roblox) needs a split that provides the type; a split without code is not dexopted.
+#[test]
+fn required_split_types_and_code_less_splits() {
+    let mut e = TestEnv::new();
+    e.boot();
+    let mut base = p("com.example.bundle").build();
+    base.apks[0].required_split_types = vec!["base__abi".into()];
+    let r = e.install(&base);
+    assert_eq!(r.return_code, INSTALL_FAILED_MISSING_SPLIT, "{r:?}");
+    // a split of another type does not help
+    let wrong = SplitBuilder::config(&base, "config.en", None).split_types(&["base__lang"]).no_code().build();
+    assert_eq!(e.install_with(&base, &[wrong], |_| {}).return_code, INSTALL_FAILED_MISSING_SPLIT);
+    // the ABI split provides it
+    let abi = SplitBuilder::config(&base, "config.x86_64", None).split_types(&["base__abi"]).no_code().build();
+    e.host.clear();
+    let r = e.install_with(&base, &[abi], |_| {});
+    assert!(r.ok(), "{r:?}");
+    let pi = e.pm.get_package_info(Caller::system(), "com.example.bundle", 0, 0).unwrap();
+    assert_eq!(pi.split_names, vec!["config.x86_64"]);
+    // only the base is handed to dex2oat
+    let d = e.host.dexopts().into_iter().find(|d| d.package == "com.example.bundle").unwrap();
+    assert_eq!(d.code_paths.len(), 1, "{d:?}");
+}
+
 #[test]
 fn split_revision_downgrade() {
     let mut e = TestEnv::new();

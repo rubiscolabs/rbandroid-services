@@ -4,6 +4,9 @@
 //!
 //! `rbwl-inject --socket PATH [--size WxH]` reads commands on stdin, one per line:
 //!   `move X Y`  `down [left|right|middle]`  `up [button]`  `click [button]`  `scroll V [H]` (detents, + = down)  `scrolls V N MS`
+//!   `drag X0 Y0 X1 Y1 [STEPS [MS]]` (left button down at X0 Y0, STEPS interpolated moves MS apart, up at X1 Y1: a window move / resize)
+//!   `rel DX DY` (relative motion, pixels, as a mouse reports it: `zwlr_virtual_pointer_v1.motion`)  `rels DX DY N MS` (N of them, MS apart)
+//!   `dblclick`  `rclick` (right click)
 //!   `key CODE` (evdev, press + release)  `keydown CODE`  `keyup CODE`  `type TEXT`  `sleep MS`  `quit`
 //! `X Y` are pixels of the output (`--size`, default 1280x800); the tool exits at EOF / `quit`.
 
@@ -137,12 +140,59 @@ fn main() {
                 c.request(ptr, proto::zwlr_virtual_pointer_v1::req::FRAME, vec![]).unwrap();
                 c.flush().unwrap();
             }
+            "rel" if nums.len() >= 2 => {
+                c.request(ptr, proto::zwlr_virtual_pointer_v1::req::MOTION, vec![Value::Uint(now_ms()), Value::fixed(nums[0]), Value::fixed(nums[1])]).unwrap();
+                c.request(ptr, proto::zwlr_virtual_pointer_v1::req::FRAME, vec![]).unwrap();
+                c.flush().unwrap();
+            }
+            "rels" if nums.len() >= 4 => {
+                for _ in 0..nums[2] as u32 {
+                    c.request(ptr, proto::zwlr_virtual_pointer_v1::req::MOTION, vec![Value::Uint(now_ms()), Value::fixed(nums[0]), Value::fixed(nums[1])]).unwrap();
+                    c.request(ptr, proto::zwlr_virtual_pointer_v1::req::FRAME, vec![]).unwrap();
+                    c.flush().unwrap();
+                    std::thread::sleep(Duration::from_micros((nums[3] * 1000.0) as u64));
+                }
+            }
             "down" => button(&mut c, button_code(rest.trim()), true),
             "up" => button(&mut c, button_code(rest.trim()), false),
             "click" => {
                 button(&mut c, button_code(rest.trim()), true);
                 std::thread::sleep(Duration::from_millis(60));
                 button(&mut c, button_code(rest.trim()), false);
+            }
+            "drag" if nums.len() >= 4 => {
+                let (steps, ms) = (nums.get(4).copied().unwrap_or(20.0).max(1.0) as u32, nums.get(5).copied().unwrap_or(16.0));
+                let mv = |c: &mut Connection, x: f64, y: f64| {
+                    c.request(ptr, proto::zwlr_virtual_pointer_v1::req::MOTION_ABSOLUTE, vec![Value::Uint(now_ms()), Value::Uint(x.round() as u32), Value::Uint(y.round() as u32), Value::Uint(size.0), Value::Uint(size.1)]).unwrap();
+                    c.request(ptr, proto::zwlr_virtual_pointer_v1::req::FRAME, vec![]).unwrap();
+                    c.flush().unwrap();
+                };
+                mv(&mut c, nums[0], nums[1]);
+                std::thread::sleep(Duration::from_millis(120));
+                button(&mut c, 0x110, true);
+                std::thread::sleep(Duration::from_millis(120));
+                for i in 1..=steps {
+                    let t = i as f64 / steps as f64;
+                    mv(&mut c, nums[0] + (nums[2] - nums[0]) * t, nums[1] + (nums[3] - nums[1]) * t);
+                    std::thread::sleep(Duration::from_micros((ms * 1000.0) as u64));
+                    // keep the connection serviced during the drag
+                    let _ = c.roundtrip(Duration::from_secs(2));
+                }
+                std::thread::sleep(Duration::from_millis(150));
+                button(&mut c, 0x110, false);
+            }
+            "dblclick" => {
+                for _ in 0..2 {
+                    button(&mut c, 0x110, true);
+                    std::thread::sleep(Duration::from_millis(40));
+                    button(&mut c, 0x110, false);
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+            }
+            "rclick" => {
+                button(&mut c, 0x111, true);
+                std::thread::sleep(Duration::from_millis(60));
+                button(&mut c, 0x111, false);
             }
             "scroll" if !nums.is_empty() => {
                 let t = now_ms();

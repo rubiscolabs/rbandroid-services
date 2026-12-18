@@ -28,6 +28,7 @@ use rbsvc_window::deps::{LayerSpec, LeashSpec, SurfaceProvider};
 use rbwm::insets::LeashId;
 use rbwm::{LayerId, LayerParent, Point, Rect, TaskId, WindowId};
 
+const E_FX_SURFACE_EFFECT: i32 = 0x20000;
 const E_FX_SURFACE_BUFFER_STATE: i32 = 0x40000;
 const E_FX_SURFACE_CONTAINER: i32 = 0x80000;
 /// `layer_state_t::eLayerHidden`
@@ -115,7 +116,10 @@ impl Sf {
     pub fn start(cm: &SpIBinder, log: bool, wl: Option<(&Arc<crate::waylandglue::WaylandLink>, rbwayland::Config)>) -> Result<Sf, String> {
         if let Some((link, config)) = wl {
             let (host, wlink) = rbwayland::channel().map_err(|e| e.to_string())?;
-            let sf = SurfaceFlinger::new(ServerConfig::default(), Box::new(host));
+            // desktop windows (no shell bridge = no app id prefix yet): an app's own window layer is shown 1:1 while it catches up with a new frame, never stretched
+            let mut server_config = ServerConfig::default();
+            server_config.core.unscaled_window_layers = link.app_id_prefix.get().is_none();
+            let sf = SurfaceFlinger::new(server_config, Box::new(host));
             for (name, b) in [(SERVICE_NAME_LEGACY, sf.legacy_service()), (SERVICE_NAME_AIDL, sf.aidl_service())] {
                 crate::sm::add_service(cm, name, &b, true, crate::DUMP_PRIORITY_DEFAULT).map_err(|e| format!("addService({name}): {e}"))?;
             }
@@ -126,6 +130,7 @@ impl Sf {
                 closes: link.clone(),
                 outputs: link.clone(),
                 input: Some(link.clone()),
+                data: Some(link.data.clone()), // clipboard and drops of other clients (crate::bridgeglue)
             };
             let handle = wlink.spawn(config, deps).map_err(|e| e.to_string())?;
             let _ = link.handle.set(handle);
@@ -236,8 +241,28 @@ struct Layers {
     tasks: HashMap<i32, SpIBinder>,
     /// window layer -> (handle, rbsf layer id)
     windows: HashMap<LayerId, (SpIBinder, i32)>,
+    /// window layer -> the buffer layer the app draws into (the child of the window container above)
+    buffers: HashMap<LayerId, (SpIBinder, i32)>,
     window_by_id: HashMap<WindowId, LayerId>,
+    /// window layer -> the task it is in
+    wtask: HashMap<LayerId, i32>,
+    /// window layers the window manager showed (and did not hide since)
+    shown: std::collections::HashSet<LayerId>,
+    /// window layers whose hide waits for the buffer of the window that replaces them ([`SfSurfaces::set_layer_visible`])
+    deferred: std::collections::HashSet<LayerId>,
     leashes: HashMap<LeashId, SpIBinder>,
+    /// `--insets-debug`: per task, a pool of [`OVERLAY_POOL`] effect layers (child of the task's container) that tint the insets regions
+    overlay: HashMap<i32, Vec<(SpIBinder, i32)>>,
+}
+
+/// How many tinted regions an insets debug overlay can show (status bar, navigation bar, cutout rects, gesture edges, keyboard).
+const OVERLAY_POOL: usize = 8;
+
+/// A tinted region of the insets debug overlay: display pixels and straight RGBA.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OverlayRegion {
+    pub rect: Rect,
+    pub rgba: [f32; 4],
 }
 
 pub struct SfSurfaces {
@@ -245,11 +270,119 @@ pub struct SfSurfaces {
     layers: Mutex<Layers>,
     log: bool,
     next_tx: std::sync::atomic::AtomicU64,
+    /// what the insets debug overlay shows now (`None`: the overlay is off)
+    overlay: Mutex<Option<HashMap<i32, Vec<OverlayRegion>>>>,
+    me: std::sync::Weak<SfSurfaces>,
 }
+
+/// How long the hide of a replaced window waits for its replacement's first buffer (`BLASTSyncEngine` gives up after 5 s as well;
+/// a window that never draws must not keep the old one on screen for ever).
+const HIDE_WAIT: Duration = Duration::from_millis(1000);
 
 impl SfSurfaces {
     pub fn new(sf: SurfaceFlinger, log: bool) -> Arc<SfSurfaces> {
-        Arc::new(SfSurfaces { sf, layers: Mutex::new(Layers { conn: None, tasks: HashMap::new(), windows: HashMap::new(), window_by_id: HashMap::new(), leashes: HashMap::new() }), log, next_tx: std::sync::atomic::AtomicU64::new(1) })
+        Arc::new_cyclic(|me| SfSurfaces {
+            sf,
+            layers: Mutex::new(Layers { conn: None, tasks: HashMap::new(), windows: HashMap::new(), buffers: HashMap::new(), window_by_id: HashMap::new(), wtask: HashMap::new(), shown: Default::default(), deferred: Default::default(), leashes: HashMap::new(), overlay: HashMap::new() }),
+            log,
+            next_tx: std::sync::atomic::AtomicU64::new(1),
+            overlay: Mutex::new(None),
+            me: me.clone(),
+        })
+    }
+
+    /// A window of `layer`'s task that the window manager showed and whose buffer layer has no buffer in rbsf yet: showing it is
+    /// pending, and the window that is on screen now must stay until it is there.
+    fn replacement_pending(&self, l: &Layers, layer: LayerId) -> bool {
+        let Some(task) = l.wtask.get(&layer) else { return false };
+        l.shown.iter().filter(|w| **w != layer && l.wtask.get(*w) == Some(task)).any(|w| l.buffers.get(w).is_some_and(|(_, id)| self.sf.with_core(|c| c.current_buffer(*id).is_none())))
+    }
+
+    /// `--insets-debug`: tints `regions` (bars, cutout, gesture edges, in display pixels) on top of every task's window. `None` turns it off.
+    /// Effect layers under the task containers: they travel through rbsf like any layer and show up on the compositor
+    /// (a solid colour of the right size and alpha), so a screenshot of the window shows where the insets are.
+    pub fn set_debug_overlay(&self, regions: Option<HashMap<i32, Vec<OverlayRegion>>>) {
+        {
+            let mut cur = self.overlay.lock().unwrap();
+            if *cur == regions {
+                return;
+            }
+            *cur = regions;
+        }
+        let tasks: Vec<i32> = self.layers.lock().unwrap().tasks.keys().copied().collect();
+        for t in tasks {
+            let _ = self.update_overlay(t);
+        }
+    }
+
+    /// The pool of overlay layers of one task (made when the task's container is), updated to the current regions.
+    fn update_overlay(&self, task: i32) -> Result<(), StatusT> {
+        let regions = self.overlay.lock().unwrap().clone();
+        let regions = regions.map(|m| m.get(&task).cloned().unwrap_or_default());
+        let Some(regions) = regions else {
+            // off: hide what exists
+            let pool = self.layers.lock().unwrap().overlay.get(&task).cloned().unwrap_or_default();
+            for (h, id) in pool {
+                self.push_handle(h, id, |ls| {
+                    ls.what |= lw::FLAGS;
+                    ls.flags = LAYER_HIDDEN;
+                    ls.mask = LAYER_HIDDEN;
+                });
+            }
+            return Ok(());
+        };
+        let _sys = AsSystem::new();
+        let (pool, parent) = {
+            let mut l = self.layers.lock().unwrap();
+            let Some(parent) = l.tasks.get(&task).cloned() else { return Ok(()) };
+            if !l.overlay.contains_key(&task) {
+                let client = self.connection(&mut l)?;
+                let mut md = LayerMetadata::default();
+                md.set_i32(METADATA_TASK_ID, task);
+                let mut pool = vec![];
+                for k in 0..OVERLAY_POOL {
+                    let c = self.create_surface(&client, &format!("InsetsDebug{k}#Task={task}"), E_FX_SURFACE_EFFECT, Some(&parent), &md)?;
+                    pool.push((c.handle.ok_or(rbbinder::status::UNEXPECTED_NULL)?, c.layer_id));
+                }
+                l.overlay.insert(task, pool);
+            }
+            (l.overlay[&task].clone(), parent)
+        };
+        let _ = parent;
+        for (k, (h, id)) in pool.into_iter().enumerate() {
+            let region = regions.get(k).filter(|r| !r.rect.is_empty());
+            self.push_handle(h, id, |ls| {
+                ls.what |= lw::FLAGS;
+                ls.mask = LAYER_HIDDEN;
+                ls.flags = if region.is_some() { 0 } else { LAYER_HIDDEN };
+                if let Some(r) = region {
+                    ls.what |= lw::POSITION | lw::CROP | lw::COLOR | lw::ALPHA | lw::LAYER;
+                    ls.x = r.rect.left as f32;
+                    ls.y = r.rect.top as f32;
+                    ls.crop = FloatRect { left: 0.0, top: 0.0, right: r.rect.width() as f32, bottom: r.rect.height() as f32 };
+                    ls.color = [r.rgba[0], r.rgba[1], r.rgba[2], r.rgba[3]];
+                    // above every window of the task (windows count up from 0)
+                    ls.z = 100_000 + k as i32;
+                }
+            });
+        }
+        Ok(())
+    }
+
+    /// One `setTransactionState` from the system with one layer state for a layer given by handle.
+    fn push_handle(&self, handle: SpIBinder, lid: i32, fill: impl FnOnce(&mut LayerState)) {
+        let _sys = AsSystem::new();
+        let mut ls = LayerState::new(handle, lid);
+        fill(&mut ls);
+        let mut st = TransactionState::new(0x5359_0000_0000_0000 | self.next_tx.fetch_add(1, Ordering::Relaxed));
+        st.composer_states.push(ls);
+        let mut d = Parcel::new();
+        d.write_interface_token(rbsf::txn::DESCRIPTOR_UI_SURFACE_COMPOSER);
+        st.write(&mut d, &LayerStateFlags::RELEASE);
+        d.write_strong_binder(None);
+        if let Err(e) = self.sf.legacy_service().transact(rbsf::txn::SET_TRANSACTION_STATE, &d, 0) {
+            eprintln!("rbserver: sf: setTransactionState for an overlay layer failed: {e}");
+        }
     }
 
     fn connection(&self, l: &mut Layers) -> Result<SpIBinder, StatusT> {
@@ -292,6 +425,19 @@ impl SfSurfaces {
             Some((h, id)) => (h.clone(), *id),
             None => return,
         };
+        self.push_to(handle, lid, layer, fill)
+    }
+
+    /// `Transaction.show/hide`: eLayerHidden of the layer's flags
+    fn push_hidden(&self, layer: LayerId, hidden: bool) {
+        self.push(layer, |ls| {
+            ls.what |= lw::FLAGS;
+            ls.flags = if hidden { LAYER_HIDDEN } else { 0 };
+            ls.mask = LAYER_HIDDEN;
+        });
+    }
+
+    fn push_to(&self, handle: SpIBinder, lid: i32, layer: LayerId, fill: impl FnOnce(&mut LayerState)) {
         let _sys = AsSystem::new();
         let mut ls = LayerState::new(handle, lid);
         fill(&mut ls);
@@ -311,6 +457,7 @@ impl SurfaceProvider for SfSurfaces {
     fn create_layer(&self, spec: &LayerSpec) -> Result<SurfaceControl, StatusT> {
         let _sys = AsSystem::new();
         let mut l = self.layers.lock().unwrap();
+        let mut new_task = None;
         let client = self.connection(&mut l)?;
         let mut md = LayerMetadata::default();
         md.set_i32(METADATA_OWNER_UID, spec.owner_uid);
@@ -323,6 +470,7 @@ impl SurfaceProvider for SfSurfaces {
                     tmd.set_i32(METADATA_TASK_ID, t);
                     let c = self.create_surface(&client, &format!("Task={t}"), E_FX_SURFACE_CONTAINER, None, &tmd)?;
                     l.tasks.insert(t, c.handle.ok_or(rbbinder::status::UNEXPECTED_NULL)?);
+                    new_task = Some(t);
                 }
                 l.tasks.get(&t).cloned()
             }
@@ -340,7 +488,16 @@ impl SurfaceProvider for SfSurfaces {
         let c = self.create_surface(&client, &spec.name, E_FX_SURFACE_BUFFER_STATE, Some(&chandle), &md)?;
         let handle = c.handle.ok_or(rbbinder::status::UNEXPECTED_NULL)?;
         l.windows.insert(spec.layer, (chandle, container.layer_id));
+        l.buffers.insert(spec.layer, (handle.clone(), c.layer_id));
         l.window_by_id.insert(spec.window, spec.layer);
+        if let LayerParent::Task(TaskId(t)) = spec.parent {
+            l.wtask.insert(spec.layer, t);
+        }
+        drop(l);
+        // the insets debug overlay of a task that did not exist before
+        if let Some(t) = new_task.filter(|_| self.overlay.lock().unwrap().is_some()) {
+            let _ = self.update_overlay(t);
+        }
         if self.log {
             eprintln!("rbserver: sf: createSurface '{}' -> layer {} under container layer {} (rbwm {:?}, parent {:?})", c.layer_name, c.layer_id, container.layer_id, spec.layer, spec.parent);
         }
@@ -368,12 +525,44 @@ impl SurfaceProvider for SfSurfaces {
     }
 
     fn set_layer_visible(&self, layer: LayerId, visible: bool) {
-        // `Transaction.show/hide`: eLayerHidden of the layer's flags
-        self.push(layer, |ls| {
-            ls.what |= lw::FLAGS;
-            ls.flags = if visible { 0 } else { LAYER_HIDDEN };
-            ls.mask = LAYER_HIDDEN;
-        });
+        if self.log {
+            eprintln!("rbserver: sf: layer {layer:?} visible={visible}");
+        }
+        {
+            let mut l = self.layers.lock().unwrap();
+            if visible {
+                l.shown.insert(layer);
+                l.deferred.remove(&layer);
+            } else {
+                l.shown.remove(&layer);
+                // the window that replaces this one drew (the window manager says so), but its buffer may still be on its way (an acquire
+                // fence not signaled yet, the app's transaction in another queue): hide only once it is there, so that the
+                // commit that takes this window away has the new one's picture in it. Never wait for ever.
+                if self.replacement_pending(&l, layer) && l.deferred.insert(layer) {
+                    drop(l);
+                    if let Some(me) = self.me.upgrade() {
+                        let _ = std::thread::Builder::new().name("rbsf-hide".into()).spawn(move || {
+                            let t0 = std::time::Instant::now();
+                            loop {
+                                std::thread::sleep(Duration::from_millis(2));
+                                let l = me.layers.lock().unwrap();
+                                if !l.deferred.contains(&layer) || !l.windows.contains_key(&layer) {
+                                    return; // shown again, or gone
+                                }
+                                if !me.replacement_pending(&l, layer) || t0.elapsed() > HIDE_WAIT {
+                                    drop(l);
+                                    me.layers.lock().unwrap().deferred.remove(&layer);
+                                    me.push_hidden(layer, true);
+                                    return;
+                                }
+                            }
+                        });
+                    }
+                    return;
+                }
+            }
+        }
+        self.push_hidden(layer, !visible);
     }
 
     fn set_layer_alpha(&self, layer: LayerId, alpha: f32) {
@@ -381,6 +570,46 @@ impl SurfaceProvider for SfSurfaces {
             ls.what |= lw::ALPHA;
             ls.color[3] = alpha;
         });
+    }
+
+    /// `ActivityRecord.reparent`: the window's container moves under the new task's container, and the task id the layers carry
+    /// (what the compositor window of rbwayland is chosen by) follows. Without this the activity that went to the picture-in-picture
+    /// task would keep being drawn in its old task's window.
+    fn reparent_layer(&self, layer: LayerId, parent: LayerParent) {
+        let LayerParent::Task(TaskId(t)) = parent else { return };
+        let (task_handle, container, buffer, client) = {
+            let _sys = AsSystem::new();
+            let mut l = self.layers.lock().unwrap();
+            let Ok(client) = self.connection(&mut l) else { return };
+            if !l.tasks.contains_key(&t) {
+                let mut tmd = LayerMetadata::default();
+                tmd.set_i32(METADATA_TASK_ID, t);
+                match self.create_surface(&client, &format!("Task={t}"), E_FX_SURFACE_CONTAINER, None, &tmd) {
+                    Ok(c) => {
+                        let Some(h) = c.handle else { return };
+                        l.tasks.insert(t, h);
+                    }
+                    Err(_) => return,
+                }
+            }
+            l.wtask.insert(layer, t);
+            (l.tasks.get(&t).cloned(), l.windows.get(&layer).cloned(), l.buffers.get(&layer).cloned(), client)
+        };
+        let (Some(task_handle), Some((ch, cid))) = (task_handle, container) else { return };
+        if self.log {
+            eprintln!("rbserver: sf: layer {layer:?} reparented under task {t}");
+        }
+        self.push_to(ch, cid, layer, |ls| {
+            ls.what |= lw::METADATA;
+            ls.reparent(Some(NativeSurfaceControl { client: Some(client), handle: Some(task_handle), layer_id: 0, name: String::new(), transform_hint: 0, width: 0, height: 0, format: 0 }));
+            ls.metadata.set_i32(METADATA_TASK_ID, t);
+        });
+        if let Some((bh, bid)) = buffer {
+            self.push_to(bh, bid, layer, |ls| {
+                ls.what |= lw::METADATA;
+                ls.metadata.set_i32(METADATA_TASK_ID, t);
+            });
+        }
     }
 
     fn set_layer_order(&self, _parent: LayerParent, order: &[(WindowId, LayerId)]) {
@@ -401,7 +630,10 @@ impl SurfaceProvider for SfSurfaces {
         let mut d = Parcel::new();
         d.write_interface_token(rbsf::txn::DESCRIPTOR_UI_SURFACE_COMPOSER);
         tx.state.write(&mut d, &LayerStateFlags::RELEASE);
-        d.write_strong_binder(tx.apply_token.as_ref());
+        // the system's own queue (no apply token), the one the window manager's show / hide / geometry transactions are in: the first
+        // buffer (held back while its acquire fence is unsignaled) and the show of its window, and the hide of the window it replaces,
+        // are applied in this order or not at all, never the hide without the buffer (a window with nothing to show)
+        d.write_strong_binder(None);
         let n = tx.state.composer_states.len();
         let r = self.sf.legacy_service().transact(rbsf::txn::SET_TRANSACTION_STATE, &d, 0);
         if self.log {
@@ -415,6 +647,10 @@ impl SurfaceProvider for SfSurfaces {
     fn destroy_layer(&self, layer: LayerId, window: WindowId) {
         let mut l = self.layers.lock().unwrap();
         l.windows.remove(&layer);
+        l.buffers.remove(&layer);
+        l.wtask.remove(&layer);
+        l.shown.remove(&layer);
+        l.deferred.remove(&layer);
         l.window_by_id.remove(&window);
     }
 

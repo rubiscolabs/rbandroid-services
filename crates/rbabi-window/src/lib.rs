@@ -2,6 +2,7 @@
 //! SurfaceFlinger client protocol. See docs/abi/android16/window.md and
 //! docs/abi/android16/surfaceflinger-client.md.
 
+pub mod a11y;
 pub mod codes;
 pub mod display;
 pub mod geometry;

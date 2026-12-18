@@ -50,6 +50,14 @@ impl Rig {
     }
 
     fn new_with_poll(privacy_poll: Duration) -> Option<Rig> {
+        Rig::new_with(privacy_poll, Duration::from_secs(3))
+    }
+
+    fn new_with(privacy_poll: Duration, keyboard_show_pending: Duration) -> Option<Rig> {
+        Rig::new_with_retry(privacy_poll, keyboard_show_pending, Duration::ZERO)
+    }
+
+    fn new_with_retry(privacy_poll: Duration, keyboard_show_pending: Duration, keyboard_show_retry: Duration) -> Option<Rig> {
         let bus = PrivateBus::try_start()?;
         let dir = bus.dir.join("home");
         let cfg = ShellConfig {
@@ -60,6 +68,8 @@ impl Rig {
             privacy_poll,
             privacy_renew: Duration::from_millis(200),
             call_timeout: Duration::from_secs(3),
+            keyboard_show_pending,
+            keyboard_show_retry,
             input_socket: Some(dir.join("input.sock")),
             ..ShellConfig::default()
         };
@@ -107,6 +117,8 @@ struct FakeIme {
     /// answers `GetSurroundingText` through the bridge
     answer_with: Mutex<Option<(Arc<ShellBridge>, IcReply)>>,
     next_req: AtomicUsize,
+    /// the next N calls fail with `NoActiveInput` (the editor's connection is not there yet)
+    no_active: AtomicUsize,
 }
 
 impl ImeCore for FakeIme {
@@ -123,10 +135,16 @@ impl ImeCore for FakeIme {
         self.log.lock().unwrap().push(format!("hide_my_soft_input {}", t.0));
     }
     fn input_call(&self, input: InputToken, call: IcCall) -> Result<(), String> {
+        if self.no_active.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+            return Err("NoActiveInput".into());
+        }
         self.calls.lock().unwrap().push((input, call));
         Ok(())
     }
     fn input_request(&self, input: InputToken, call: IcCall, on_request: &mut dyn FnMut(Option<RequestId>)) -> Result<(), String> {
+        if self.no_active.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+            return Err("NoActiveInput".into());
+        }
         let id = RequestId(self.next_req.fetch_add(1, Ordering::SeqCst) as u64 + 100);
         self.calls.lock().unwrap().push((input, call));
         on_request(Some(id));
@@ -563,6 +581,39 @@ fn start_input(bridge: &ShellBridge, token: u64, package: &str, input_type: i32,
 }
 
 #[test]
+fn text_that_arrives_before_the_field_is_connected_waits_for_it_instead_of_being_lost() {
+    // the shell's keyboard is up a moment before the editor's `startInput` reaches us: the first key of a field and the keyboard's first
+    // `GetSurroundingText` used to fail ("no field has the keyboard" / `NoActiveInput`)
+    let Some(mut rig) = Rig::new() else { return };
+    let ime = Arc::new(FakeIme::default());
+    rig.bridge.attach_ime(ime.clone());
+    let b = rig.bridge.clone();
+    ShellKeyboard::bind(&*b, ImeToken(9), "com.rubisco.shell/.Keyboard", 0);
+    let rig = &rig;
+    std::thread::scope(|sc| {
+        // 1. no input at all yet
+        let commit = sc.spawn(|| rig.shell().call_android("/com/rubisco/Android/Ime", "com.rubisco.Android.Ime", "CommitText", vec![Value::s(APP_ID), Value::s("v"), Value::i(1)]));
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(ime.calls.lock().unwrap().is_empty(), "nothing can be sent before the input exists");
+        start_input(&b, 1, APP, 1, 0);
+        assert_eq!(commit.join().unwrap().expect("the key waited for the field").body, vec![Value::b(true)]);
+        // 2. the input exists, its connection not yet (two refusals)
+        ime.no_active.store(2, Ordering::SeqCst);
+        let r = rig.shell().call_android("/com/rubisco/Android/Ime", "com.rubisco.Android.Ime", "CommitText", vec![Value::s(APP_ID), Value::s("l"), Value::i(1)]);
+        assert_eq!(r.expect("retried").body, vec![Value::b(true)]);
+        // 3. the surrounding text of a field whose connection arrives a moment late
+        *ime.answer_with.lock().unwrap() = Some((b.clone(), IcReply::SurroundingText(Some(rbime::SurroundingText { text: "vlc".into(), selection_start: 3, selection_end: 3, offset: 0 }))));
+        ime.no_active.store(3, Ordering::SeqCst);
+        let r = rig.shell().call_android("/com/rubisco/Android/Ime", "com.rubisco.Android.Ime", "GetSurroundingText", vec![Value::s(APP_ID), Value::i(10), Value::i(0)]).expect("surrounding text");
+        assert_eq!(r.body, vec![Value::b(true), Value::s("vlc"), Value::i(3), Value::i(3), Value::i(0)]);
+    });
+    let calls = ime.calls.lock().unwrap();
+    assert!(matches!(&calls[0].1, IcCall::CommitText { text, .. } if text == "v"), "{calls:?}");
+    assert!(matches!(&calls[1].1, IcCall::CommitText { text, .. } if text == "l"));
+    rig.bridge.shutdown();
+}
+
+#[test]
 fn keyboard_show_inset_hidden_and_real_text_commit() {
     let Some(mut rig) = Rig::new() else { return };
     let ime = Arc::new(FakeIme::default());
@@ -656,6 +707,106 @@ fn keyboard_show_inset_hidden_and_real_text_commit() {
     rig.bridge.shutdown();
 }
 
+/// What a `startInput` may and may not do to the shell's keyboard (a tap in an app is a `startInput` for the window or the field,
+/// never a request to show): nothing, unless the keyboard is up (or was asked for a moment ago) for another layout.
+#[test]
+fn a_start_input_never_raises_a_keyboard() {
+    let Some(rig) = Rig::new_with(Duration::from_millis(20), Duration::from_millis(400)) else { return };
+    let ime = Arc::new(FakeIme::default());
+    rig.bridge.attach_ime(ime.clone());
+    let b = &rig.bridge.clone();
+    ShellKeyboard::bind(&**b, ImeToken(9), "com.rubisco.shell/.Keyboard", 0);
+    let shows = || rig.shell().calls("ShowForApp").len();
+    let hides = || rig.shell().calls("HideForApp").len();
+
+    // windows and fields gain the input focus: taps in F-Droid (a window with no editor, then another app's window, then a text field)
+    start_input(b, 1, APP, 0, 0);
+    start_input(b, 2, "org.fdroid.fdroid", 0, 0);
+    start_input(b, 3, "com.google.android.permissioncontroller", 0, 0);
+    start_input(b, 4, "org.fdroid.fdroid", 0x8001, 0x2000003); // the search field
+    start_input(b, 5, "org.fdroid.fdroid", 0x8001, 0x2000003); // restarted
+    // a call that went out after them says they all went out
+    ShellKeyboard::hide(&**b, ShowHideReason::HideSoftInput, None);
+    rig.shell().wait_call("HideForApp", 1);
+    assert_eq!(shows(), 0, "no startInput asked for a keyboard");
+
+    // the core asks for the search field's keyboard: that, and only that, is a ShowForApp
+    ShellKeyboard::show(&**b, ShowHideReason::ShowSoftInput, None);
+    let c = &rig.shell().wait_call("ShowForApp", 1)[0];
+    assert_eq!((c.s(0).as_str(), c.s(1).as_str()), ("waydroid.org.fdroid.fdroid", "normal"));
+    // while it is up, the same field restarting is nothing, and a field of another layout moves it
+    rig.shell().emit_inset("waydroid.org.fdroid.fdroid", 700);
+    wait_for("up", || ime.log.lock().unwrap().contains(&"visible 9 700".to_string()).then_some(()));
+    start_input(b, 6, "org.fdroid.fdroid", 0x8001, 0x2000003);
+    start_input(b, 7, "org.fdroid.fdroid", 0x81, 0x6); // a password field
+    let c = &rig.shell().wait_call("ShowForApp", 2)[1];
+    assert_eq!(c.s(1), "password");
+    assert_eq!(shows(), 2);
+
+    // the shell takes the keyboard down without saying Hidden (the user changed windows in the shell): nothing is up any more
+    rig.shell().emit_inset("waydroid.org.fdroid.fdroid", 0);
+    wait_for("down", || ime.log.lock().unwrap().contains(&"hidden 9".to_string()).then_some(()));
+    // a stale request must not bring it back with the next window: not now (the shell said it is down but a request may still be on its way) ...
+    std::thread::sleep(Duration::from_millis(500)); // longer than keyboard_show_pending
+    start_input(b, 8, "com.google.android.permissioncontroller", 0, 0);
+    start_input(b, 9, "org.fdroid.fdroid", 0, 0);
+    start_input(b, 10, "org.fdroid.fdroid", 0x1, 0); // a field of another type
+    ShellKeyboard::hide(&**b, ShowHideReason::HideSoftInput, None);
+    rig.shell().wait_call("HideForApp", 2);
+    assert_eq!(shows(), 2, "a keyboard that is not up is not raised by a startInput");
+    assert_eq!(hides(), 2);
+    rig.bridge.shutdown();
+}
+
+/// The shell may not have focused the app's window when the first `ShowForApp` arrives ("none is focused; ignored"): the ask is repeated until
+/// the shell's `Inset` says the keyboard is up, never beyond `keyboard_show_pending`, and not after a hide.
+#[test]
+fn show_for_app_is_repeated_until_the_shell_has_the_window_focused() {
+    let Some(rig) = Rig::new_with_retry(Duration::from_millis(20), Duration::from_millis(1500), Duration::from_millis(100)) else { return };
+    let ime = Arc::new(FakeIme::default());
+    rig.bridge.attach_ime(ime.clone());
+    let b = &rig.bridge.clone();
+    ShellKeyboard::bind(&**b, ImeToken(9), "com.rubisco.shell/.Keyboard", 0);
+
+    // the order the service uses: startInput, then the show; the shell ignores the first asks (its focus is a moment behind)
+    start_input(b, 1, APP, 0x1, 0);
+    ShellKeyboard::show(&**b, ShowHideReason::ShowSoftInput, None);
+    let calls = rig.shell().wait_call("ShowForApp", 3);
+    assert!(calls.iter().all(|c| (c.s(0).as_str(), c.s(1).as_str()) == (APP_ID, "normal")), "every ask names the field's app and layout");
+    // the window gets the focus and the keyboard comes up: the asks stop
+    rig.shell().emit_inset(APP_ID, 700);
+    wait_for("up", || ime.log.lock().unwrap().contains(&"visible 9 700".to_string()).then_some(()));
+    std::thread::sleep(Duration::from_millis(250));
+    let n = rig.shell().calls("ShowForApp").len();
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(rig.shell().calls("ShowForApp").len(), n, "no ask after the keyboard is up");
+
+    // a keyboard that never comes up is asked for only inside the pending window
+    rig.shell().emit_inset(APP_ID, 0);
+    ShellKeyboard::hide(&**b, ShowHideReason::HideSoftInput, None);
+    rig.shell().wait_call("HideForApp", 1);
+    rig.shell().clear();
+    ShellKeyboard::show(&**b, ShowHideReason::ShowSoftInput, None);
+    rig.shell().wait_call("ShowForApp", 3);
+    std::thread::sleep(Duration::from_millis(1800));
+    let n = rig.shell().calls("ShowForApp").len();
+    assert!(n <= 16, "bounded by keyboard_show_pending: {n}");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(rig.shell().calls("ShowForApp").len(), n, "nothing after keyboard_show_pending");
+
+    // a hide ends the asks at once
+    rig.shell().clear();
+    ShellKeyboard::show(&**b, ShowHideReason::ShowSoftInput, None);
+    rig.shell().wait_call("ShowForApp", 1);
+    ShellKeyboard::hide(&**b, ShowHideReason::HideSoftInput, None);
+    rig.shell().wait_call("HideForApp", 1);
+    std::thread::sleep(Duration::from_millis(100));
+    let n = rig.shell().calls("ShowForApp").len();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(rig.shell().calls("ShowForApp").len(), n, "no ask after a hide");
+    rig.bridge.shutdown();
+}
+
 #[test]
 fn the_keyboard_bridge_drives_the_real_ime_service() {
     use rbsvc_ime::{Hooks, ImeSvc, ThreadScheduler};
@@ -721,7 +872,7 @@ fn permission_install_uninstall_and_vpn_prompts_are_answered_into_the_cores() {
         &**b,
         &rbpm::host::ConfirmationRequest {
             session_id: 31,
-            kind: rbpm::host::ConfirmationKind::Install { pre_approval: false, package_name: Some("com.example.new".into()), app_label: Some("New App".into()), is_update: false, requester_package: "org.fdroid.fdroid".into(), requester_uid: 10050 },
+            kind: rbpm::host::ConfirmationKind::Install { pre_approval: false, package_name: Some("com.example.new".into()), app_label: Some("New App".into()), is_update: false, requester_package: "org.fdroid.fdroid".into(), requester_uid: 10050, apk_path: None },
         },
     );
     ShellPrompt::request_user_confirmation(
@@ -743,7 +894,7 @@ fn permission_install_uninstall_and_vpn_prompts_are_answered_into_the_cores() {
         &**b,
         &rbpm::host::ConfirmationRequest {
             session_id: 33,
-            kind: rbpm::host::ConfirmationKind::Install { pre_approval: false, package_name: Some("com.example.gone".into()), app_label: None, is_update: false, requester_package: "org.fdroid.fdroid".into(), requester_uid: 10050 },
+            kind: rbpm::host::ConfirmationKind::Install { pre_approval: false, package_name: Some("com.example.gone".into()), app_label: None, is_update: false, requester_package: "org.fdroid.fdroid".into(), requester_uid: 10050, apk_path: None },
         },
     );
     let gone = rig.shell().wait_call("RequestInstall", 2)[1].body[0].as_u64().unwrap();
@@ -757,6 +908,29 @@ fn permission_install_uninstall_and_vpn_prompts_are_answered_into_the_cores() {
     let c = &rig.shell().wait_call("Cancel", cancels + 1)[cancels];
     assert_eq!(c.body[0].as_u64(), Some(gone));
     assert_eq!(confirm(gone, true).body, vec![Value::b(false)], "closed: no longer answerable");
+    // the dialog names the APK (not the installer's label, not the package) and carries its icon as a PNG the shell can read; both are gone with the dialog
+    ShellPrompt::request_user_confirmation(
+        &**b,
+        &rbpm::host::ConfirmationRequest {
+            session_id: 34,
+            kind: rbpm::host::ConfirmationKind::Install {
+                pre_approval: false,
+                package_name: Some(APP.into()),
+                app_label: Some("Installer's label".into()),
+                is_update: false,
+                requester_package: "org.fdroid.fdroid".into(),
+                requester_uid: 10050,
+                apk_path: Some(fixture("MyFirstApp.apk").to_string_lossy().into_owned()),
+            },
+        },
+    );
+    let with_apk = &rig.shell().wait_call("RequestInstall", 3)[2];
+    assert_eq!(with_apk.s(2), "My First App");
+    let icon = with_apk.body[5].as_dict().unwrap().into_iter().find(|(k, _)| k == "icon").map(|(_, v)| v.as_str().unwrap().to_string()).expect("an icon option");
+    assert!(icon.ends_with(".png") && std::fs::read(&icon).unwrap().starts_with(b"\x89PNG"), "{icon}");
+    ShellPrompt::cancel_user_confirmation(&**b, 34);
+    rig.shell().wait_call("Cancel", cancels + 2);
+    assert!(!Path::new(&icon).exists(), "the preview icon is removed with the dialog");
     // a permission prompt cannot be answered as a confirmation
     PermissionPrompt::request_permissions(&**b, 6, APP, 0, &["android.permission.CAMERA".into()]);
     let p6 = rig.shell().wait_call("RequestPermissions", 2)[1].body[0].as_u64().unwrap();
@@ -1214,4 +1388,45 @@ fn the_bridge_is_every_shell_trait_object() {
     b.task_created(1, Some(&ComponentName::new("a.b", "a.b.C")), None, true, 0);
     assert_eq!(b.pending_prompts().len(), 1, "a prompt is kept until there is a shell to show it");
     b.shutdown();
+}
+
+#[test]
+fn the_pip_window_is_announced_with_hints_on_its_own_app_id_and_cleared_when_it_ends() {
+    use rbshell_api::{PipAction, PipWindow};
+    let Some(mut rig) = Rig::new() else { return };
+    rig.bridge.task_created(9, Some(&ComponentName::new(APP, "com.example.myfirstapp.MainActivity")), None, true, 0);
+    let w = PipWindow {
+        task: 9,
+        package: APP.into(),
+        bounds: [600, 1500, 1040, 1750],
+        aspect: 16.0 / 9.0,
+        title: Some("Now playing".into()),
+        subtitle: None,
+        actions: vec![PipAction { index: 0, title: "Pause".into(), description: "Pause playback".into(), enabled: true, show_icon: true, icon: Some(std::sync::Arc::new(rbshell_api::PipIcon { width: 2, height: 2, rgba: vec![255; 16] })) }],
+        close_action: None,
+        stashed: false,
+        detached: false,
+    };
+    rig.bridge.pip_changed(9, Some(&w));
+    let c = &rig.shell().wait_call("SetWindowHints", 1)[0];
+    let pip_id = format!("{APP_ID}.pip");
+    assert_eq!((c.path.as_str(), c.iface.as_str(), c.s(0)), ("/com/rubisco/Shell/Display", "com.rubisco.Shell.Display", pip_id.clone()));
+    let d = c.body[1].as_dict().unwrap();
+    let get = |k: &str| d.iter().find(|(n, _)| n == k).map(|(_, v)| v);
+    assert_eq!(get("pip").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(get("always_on_top").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!((get("x").and_then(|v| v.as_i32()), get("y").and_then(|v| v.as_i32()), get("w").and_then(|v| v.as_i32()), get("h").and_then(|v| v.as_i32())), (Some(600), Some(1500), Some(440), Some(250)));
+    assert_eq!(get("title").and_then(|v| v.as_str()), Some("Now playing"));
+    assert!(get("actions").is_some(), "the actions travel as a(usbbay)");
+    // the shell asks for expand / close through our object only for a window we announced
+    assert_eq!(rig.bridge.windows_pip_task(&pip_id), Some(9));
+    assert_eq!(rig.bridge.windows_pip_task(APP_ID), Some(9), "the plain app id finds it too");
+    assert_eq!(rig.bridge.windows_pip_task("waydroid.other"), None);
+    // a restarted shell is told again
+    rig.restart_shell();
+    assert_eq!(rig.shell().wait_call("SetWindowHints", 1)[0].s(0), pip_id);
+    // PiP ends
+    rig.bridge.pip_changed(9, None);
+    assert_eq!(rig.shell().wait_call("ClearWindowHints", 1)[0].s(0), pip_id);
+    assert_eq!(rig.bridge.windows_pip_task(&pip_id), None);
 }

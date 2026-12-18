@@ -459,3 +459,19 @@ fn start_instrumentation_of_an_unknown_component_is_an_illegal_argument() {
     });
     assert!(matches!(r, Err(Status::Exception { code: EX_SECURITY, .. })), "{r:?}");
 }
+
+#[test]
+fn a_broadcast_whose_extras_carry_a_binder_is_accepted() {
+    // androidx.test's InstrumentationConnection.init: `sendBroadcast(intent)` with a Messenger binder in the extras (oracle workflow 4: every CTS class died here)
+    let h = Harness::new();
+    h.install_app("com.t", 10020);
+    let app = FakeApp::new(4000, 10020);
+    let _ = h.launch("com.t", &app);
+    let mut i = Intent::with_action("androidx.test.runner.ACTION_X");
+    let mut ex = Bundle::new();
+    ex.put_binder("binder", Some(dummy()));
+    ex.put_string("s", "v");
+    i.extras = Some(ex);
+    let r = h.raw(4000, 10020, am::calls::code::BROADCAST_INTENT_WITH_FEATURE, false, |d| write_plain_broadcast(d, &app.binder(), &i));
+    assert!(r.is_ok(), "broadcast with a binder in the extras: {r:?}");
+}

@@ -320,6 +320,7 @@ impl WindowManager {
             layer: None,
             layer_shown: false,
             shown_once: false,
+            exiting: false,
             last_geometry: None,
             last_alpha: 1.0,
             frames: ClientWindowFrames::default(),
@@ -402,17 +403,33 @@ impl WindowManager {
             Some(w) if w.session == session => {}
             _ => return,
         }
+        self.client_removes = true;
+        self.remove_window_inner(window);
+        self.client_removes = false;
+        self.place();
+    }
+
+    /// `WindowState.DeathRecipient`: the window's `IWindow` died with its process: nothing will replace the window, so no last frame is kept.
+    pub fn remove_dead_window(&mut self, session: SessionId, window: WindowId) {
+        match self.windows.get(&window) {
+            Some(w) if w.session == session => {}
+            _ => return,
+        }
         self.remove_window_inner(window);
         self.place();
     }
 
     /// Destroys a window's surface: hide, then destroy the layer, exactly once.
     pub(crate) fn destroy_surface(&mut self, id: WindowId) {
+        if wm_trace_on() {
+            eprintln!("rbwm: destroy_surface {id:?}");
+        }
         let Some(w) = self.windows.get_mut(&id) else { return };
         let Some(layer) = w.layer.take() else {
             w.draw_state = DrawState::NoSurface;
             return;
         };
+        w.exiting = false;
         let shown = std::mem::replace(&mut w.layer_shown, false);
         w.shown_once = false;
         w.draw_state = DrawState::NoSurface;
@@ -438,7 +455,36 @@ impl WindowManager {
         let (display, token, parent, session) = (w.display, w.token, w.parent, w.session);
         let was_focused = w.focused;
         let task = self.task_of(&self.windows[&id]);
-        self.destroy_surface(id);
+        if wm_trace_on() {
+            let w = &self.windows[&id];
+            eprintln!("rbwm: remove_window {id:?} client_removes {} layer_shown {} token_removing {:?} requested {}", self.client_removes, w.layer_shown, self.token_removing, self.token_visible_requested(w));
+        }
+        let replaceable = {
+            let w = &self.windows[&id];
+            w.layer.is_some()
+                && w.layer_shown
+                && w.parent.is_none()
+                && w.attrs.is_app_window()
+                && w.attrs.type_ != wtype::TYPE_APPLICATION_STARTING
+                && self.client_removes
+                && self.token_removing != Some(w.token)
+                && self.tokens.get(&w.token).and_then(|t| t.activity.as_ref()).is_some_and(|a| a.visible_requested)
+                && closing_hold_enabled()
+        };
+        if replaceable {
+            // the activity is still on screen and will add a window again (a relaunch): its last frame stays until that one has drawn
+            let w = self.windows.get_mut(&id).unwrap();
+            let layer = w.layer.take().unwrap();
+            w.layer_shown = false;
+            w.shown_once = false;
+            w.draw_state = DrawState::NoSurface;
+            w.last_geometry = None;
+            w.last_alpha = 1.0;
+            self.lingering.push(Lingering { token, layer, window: id });
+            self.emit(Effect::ScheduleClosingTimeout { token, delay_ms: CLOSING_TIMEOUT_MS });
+        } else {
+            self.destroy_surface(id);
+        }
         let pending_sync = self.windows[&id].prepare_sync_seq_id;
         if pending_sync > 0 {
             // A removed window can never draw again: complete its sync.
@@ -588,12 +634,26 @@ impl WindowManager {
             view_visibility == VIEW_VISIBLE
                 && (self.tokens.get(&w.token).and_then(|t| t.activity.as_ref()).is_none()
                     || w.attrs.type_ == wtype::TYPE_APPLICATION_STARTING
-                    || self.token_visible_requested(w))
+                    // `ActivityRecord.isClientVisible()`: an activity that was told to hide but whose windows are held on screen for its
+                    // replacement (`closing`) still has surfaces: a relayout of its window must not destroy the layer being shown
+                    || self.token_shown(w))
         };
 
+        if wm_trace_on() {
+            let w = &self.windows[&window];
+            eprintln!("rbwm: relayout {window:?} visibility {view_visibility} should_relayout {should_relayout} layer {:?} token_shown {} requested {}", w.layer, self.token_shown(w), self.token_visible_requested(w));
+        }
         if !should_relayout && self.windows[&window].layer.is_some() {
             result |= RELAYOUT_RES_SURFACE_CHANGED;
-            self.destroy_surface(window);
+            // the stopped activity's window while the activity that replaces it has not drawn: its picture stays until then
+            let held = closing_hold_enabled() && self.windows[&window].layer_shown && self.tokens.get(&self.windows[&window].token).and_then(|t| t.activity.as_ref()).is_some_and(|a| a.closing);
+            if held {
+                self.windows.get_mut(&window).unwrap().exiting = true;
+            } else {
+                self.destroy_surface(window);
+            }
+        } else if should_relayout {
+            self.windows.get_mut(&window).unwrap().exiting = false;
         }
         let mut surface = SurfaceAction::None;
         if should_relayout && want_surface {

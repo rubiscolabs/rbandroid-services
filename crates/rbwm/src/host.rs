@@ -37,6 +37,9 @@ pub enum Effect {
     /// Show/hide a layer (`WindowStateAnimator.showSurfaceRobustlyLocked` / `hide`).
     SetLayerVisible { layer: LayerId, window: WindowId, visible: bool },
     SetLayerAlpha { layer: LayerId, window: WindowId, alpha: f32 },
+    /// The window's layer moved to another parent: its activity was reparented to another task
+    /// (`ActivityRecord.reparent`, e.g. the picture-in-picture activity leaving its task for the pinned one).
+    ReparentLayer { layer: LayerId, window: WindowId, parent: LayerParent },
     /// Stacking order of the layers under one parent, bottom to top.
     SetLayerOrder { parent: LayerParent, order: Vec<(WindowId, LayerId)> },
     /// The IME layer must be drawn directly above the shell window of this task
@@ -75,6 +78,17 @@ pub enum Effect {
     /// The first main window of an activity finished drawing (`ActivityRecord.onWindowsDrawn`);
     /// used for launch completion and `reportFullyDrawn`-style bookkeeping.
     ActivityDrawn { token: TokenId, task: Option<TaskId> },
+    /// A starting window (splash screen) was added for an activity (`add_starting_window`): the shell shows it in the task's window,
+    /// below the real windows, until [`Effect::StartingWindowRemoved`].
+    StartingWindowAdded { token: TokenId, task: TaskId },
+    /// The starting window went away. For `Drawn` this comes after the effects that show the activity's own window.
+    StartingWindowRemoved { token: TokenId, task: TaskId, reason: crate::wm::StartingRemoval },
+    /// The starting window moved to another activity of the same task (`ActivityRecord.transferStartingWindow`): its activity finished before it
+    /// drew and the next one, in the same task, took over (a trampoline: Luanti's `MainActivity` hands over to `GameActivity`). Nothing changes on
+    /// screen; the splash stays until `to` draws.
+    StartingWindowTransferred { from: TokenId, to: TokenId, task: TaskId },
+    /// Remove the starting window of `token` after this long if it is still there (`H.STARTING_WINDOW_TIMEOUT`); call `starting_window_timeout`.
+    ScheduleStartingTimeout { token: TokenId, delay_ms: i64 },
     /// A sync requested with `request_sync` completed (`BLASTSyncEngine` equivalent).
     SyncFinished { window: WindowId, seq: i32 },
     /// An embedded (`SurfaceControlViewHost`) window was granted an input channel, updated or revoked.
@@ -86,6 +100,9 @@ pub enum Effect {
     RotationChanged { watcher: u64, display: DisplayId, rotation: i32 },
     /// Hide a toast window after this long (`H.WINDOW_HIDE_TIMEOUT`); call `toast_timeout`.
     ScheduleToastTimeout { window: WindowId, delay_ms: i64 },
+    /// An activity was hidden while its windows were on screen: they stay shown until the activity that replaces it drew; hide them
+    /// after this long anyway (`APP_TRANSITION_TIMEOUT`); call `closing_timeout`.
+    ScheduleClosingTimeout { token: TokenId, delay_ms: i64 },
 
     // ----- client callbacks (`IWindow`) --------------------------------------------------------
     /// `IWindow.resized` (delivered through `WindowStateResizeItem` on Android 16).

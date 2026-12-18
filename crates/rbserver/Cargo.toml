@@ -29,6 +29,8 @@ rbbcast = { path = "../rbbcast" }
 rbime = { path = "../rbime" }
 rbperm = { path = "../rbperm" }
 rbpm = { path = "../rbpm" }
+rbapk = { path = "../rbapk" }
+rbwebview = { path = "../rbwebview" }
 rbnotify = { path = "../rbnotify" }
 rbmisc = { path = "../rbmisc" }
 rbnet = { path = "../rbnet" }
@@ -40,6 +42,8 @@ rbsvc-am = { path = "../rbsvc-am" }
 rbsvc-window = { path = "../rbsvc-window" }
 rbsvc-task = { path = "../rbsvc-task" }
 rbsvc-ime = { path = "../rbsvc-ime" }
+rbsvc-autofill = { path = "../rbsvc-autofill" }
+rbautofill = { path = "../rbautofill" }
 rbsvc-perm = { path = "../rbsvc-perm" }
 rbsvc-pm = { path = "../rbsvc-pm" }
 rbsvc-notify = { path = "../rbsvc-notify" }
@@ -49,6 +53,13 @@ rbabi-notif = { path = "../rbabi-notif" }
 rbpi = { path = "../rbpi" }
 rbshell = { path = "../rbshell" }
 rbshell-api = { path = "../rbshell-api" }
+rbdesk = { path = "../rbdesk" }
+rbfiles = { path = "../rbfiles" }
+rbvpn = { path = "../rbvpn" }
+rbsensor = { path = "../rbsensor" }
+rbhaptics = { path = "../rbhaptics" }
+rbsvc-audio = { path = "../rbsvc-audio" }
+rbaudio = { path = "../rbaudio" }
 
 [dev-dependencies]
 rbsm = { path = "../rbsm" }

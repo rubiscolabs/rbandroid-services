@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=com.rubisco.Android
+Exec=/usr/bin/false
+SystemdService=rbandroid-ng.service

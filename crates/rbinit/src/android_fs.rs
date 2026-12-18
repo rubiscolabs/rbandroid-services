@@ -217,6 +217,10 @@ pub fn setup(cfg: &Config) -> io::Result<AndroidEnv> {
             }
         }
     }
+    // the V4L2 video decoder the outer namespace bound in (rbnative --v4l2-dec): hardware video decode
+    if std::env::var_os("RB_V4L2_DEC").is_some() && Path::new("/dev/video-decoder").exists() {
+        let _ = sys::bind("/dev/video-decoder", p("/dev/video-decoder"), false).map_err(|e| note!(notes, "video decoder node: {e}"));
+    }
     sys::mkdir_p(&p("/dev/socket"), 0o755)?;
     // logd first: everything below that logs (linkerconfig, bionic's async_safe) is visible
     let logd = crate::logd::Logd::new(200_000);
@@ -278,11 +282,19 @@ pub fn setup(cfg: &Config) -> io::Result<AndroidEnv> {
     match &cfg.data_src {
         Some(d) => {
             sys::bind(d, p("/data"), false)?;
+            // Android mounts /data nosuid,nodev (CTS FileSystemPermissionTest.testDataIsNosuid)
+            let _ = sys::remount_bind_with(p("/data"), libc::MS_NOSUID | libc::MS_NODEV).map_err(|e| note!(notes, "/data nosuid: {e}"));
             note!(notes, "/data: {} (persistent)", d.display());
         }
         None => {
             sys::mount_fs("tmpfs", p("/data"), "tmpfs", libc::MS_NOSUID | libc::MS_NODEV, Some("mode=0771"))?;
             note!(notes, "/data: tmpfs");
+        }
+    }
+    // /odm and /oem are read-only partitions on Android (CTS FileSystemPermissionTest): a read-only bind of themselves
+    for d in ["/odm", "/oem"] {
+        if p(d).is_dir() {
+            let _ = sys::bind(p(d), p(d), false).and_then(|_| sys::remount_ro(p(d))).map_err(|e| note!(notes, "{d} read-only: {e}"));
         }
     }
     sys::chmod(&p("/data"), 0o771)?;
@@ -381,6 +393,20 @@ pub fn setup(cfg: &Config) -> io::Result<AndroidEnv> {
         note!(notes, "classpaths: from derive_classpath ({} exports)", exports.len());
     }
     env.extend(exports);
+    // `RBENV_NAME=value` in rbinit's own environment (rbnative --env, tools/phone/start.sh RBNG_ANDROID_ENV) becomes `NAME=value` in every Android
+    // process (zygote and its children): Mesa/turnip tuning (MESA_SHADER_CACHE_DIR, TU_DEBUG, ...) without rebuilding the image. A value that is an
+    // absolute path under /data is created world-writable (sticky) first: apps of different uids share it.
+    for (k, v) in std::env::vars() {
+        if let Some(name) = k.strip_prefix("RBENV_") {
+            if v.starts_with("/data/") {
+                let d = p(&v);
+                let _ = std::fs::create_dir_all(&d);
+                let _ = std::fs::set_permissions(&d, std::os::unix::fs::PermissionsExt::from_mode(0o1777));
+            }
+            note!(notes, "android env: {name}={v}");
+            env.insert(name.to_string(), v);
+        }
+    }
 
     // --- 11. the long-lived Android mount namespace every Android process joins (see svc::create_android_ns)
     let holder = svc::create_android_ns(root)?;

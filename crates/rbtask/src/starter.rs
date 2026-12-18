@@ -7,6 +7,7 @@
 use crate::lifecycle::compute_task_affinity;
 use crate::manager::*;
 use crate::model::*;
+use crate::pip::PictureInPictureParams;
 use crate::types::*;
 
 /// Mutable state of one start (`ActivityStarter`'s `m*` fields).
@@ -204,6 +205,13 @@ impl TaskManager {
             stop_deadline: None,
             destroy_deadline: None,
             idle_deadline: None,
+            pip_args: PictureInPictureParams::default(),
+            enter_pip_on_task_switch: false,
+            pause_pending_for_pip: false,
+            pip_disallowed_until: 0,
+            auto_entering_pip: false,
+            should_dock_big_overlays: false,
+            launch_into_pip: false,
             info,
         };
         self.records.insert(token, rec);
@@ -385,19 +393,28 @@ impl TaskManager {
 
         let started_task: TaskId;
         if new_task {
+            // `Task.startActivityLocked`: "If a new task is being launched, then mark the existing top activity as supporting
+            // picture-in-picture while pausing only if the starting activity would not be considered an overlay"
+            if s.do_resume && !s.avoid_move {
+                let disallow = s.options.disallow_enter_pip_while_launching;
+                self.enable_enter_pip_on_task_switch(prev_top_task, disallow);
+            }
             let t = self.set_new_task(&mut s);
             started_task = t;
         } else {
             started_task = target_task.unwrap();
             if s.adding_to_task {
-                self.add_or_reparent_starting_activity(&s, started_task);
+                self.add_or_reparent_starting_activity(&s, started_task, false);
             }
         }
         if s.do_resume && !s.avoid_move {
             self.move_task_to_front_internal(started_task, "reuseOrNewTask");
         }
-        let _ = prev_top_task;
         self.recents_add(started_task);
+        // "If Activity's launching into PiP, move the mStartActivity immediately to pinned mode."
+        if let Some(p) = s.options.launch_into_pip.clone() {
+            self.launch_into_pip(r, s.source, p);
+        }
         Ok(START_SUCCESS)
     }
 
@@ -759,12 +776,12 @@ impl TaskManager {
         };
         self.attach_task(id, s.do_resume);
         self.push(crate::effects::Effect::TaskCreated { task: id, real_activity: real, affinity: aff, resizeable: rz, user_id: user });
-        self.add_or_reparent_starting_activity(s, id);
+        self.add_or_reparent_starting_activity(s, id, true);
         id
     }
 
     /// `ActivityStarter.addOrReparentStartingActivity`.
-    fn add_or_reparent_starting_activity(&mut self, s: &Start, task: TaskId) {
+    fn add_or_reparent_starting_activity(&mut self, s: &Start, task: TaskId, new_task: bool) {
         let r = s.r;
         if !self.task(task).attached {
             // A task restored from recents re-enters the hierarchy.
@@ -782,6 +799,13 @@ impl TaskManager {
         self.task_mut(task).last_active_time = self.now;
         self.mutations += 1;
         self.push(crate::effects::Effect::ActivityAdded { token: r, task, component: comp });
+        // `ActivityRecord.showStartingWindow` -> `getStartingWindowType`: a splash screen for an activity that opens a task or whose process
+        // is not running (nothing of it is on screen yet); not for one in a running process that joins a task already on screen (the
+        // window below stays until the new one has drawn) and not for a translucent one (the activity below shows through it anyway).
+        let process_running = self.proc_attached(&self.proc_key(r)).is_some();
+        if (new_task || !process_running) && !self.rec(r).info.translucent {
+            self.push(crate::effects::Effect::StartingWindow { token: r, task, new_task, process_running });
+        }
         self.push(crate::effects::Effect::TaskChanged { task });
     }
 

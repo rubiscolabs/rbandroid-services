@@ -2,7 +2,7 @@
 
 Functional core of Android 16 QPR2 broadcast delivery (`BroadcastController` + the per-process
 `BroadcastQueueImpl`), for Rubisco's `system_server` replacement. Design, adapter contract (exact
-binder methods and `IApplicationThread` arguments) and behaviour map: `docs/core/rbbcast.md`.
+binder methods and `IApplicationThread` arguments) and behaviour map: the old design note `docs/core/rbbcast.md` (removed from the tree, in git history).
 
 Layout: `intent` (Intent/Uri/Bundle view types), `filter` (IntentFilter + PatternMatcher matching,
 swappable for rbabi-intent's), `host` (Host/PackageInfoSource traits, Effect enum), `types`

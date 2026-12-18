@@ -9,6 +9,9 @@
 //!   plus the modifier state to characters with its own key character map. The caller keeps the modifier state from the key events.
 //! * The keyboard focus enables `zwp_text_input_v3`, so composed text (dead keys, input methods) arrives as [`InputEvent::Text`]; ordinary
 //!   typing stays `wl_keyboard.key`.
+//! * **Pointer capture** ([`crate::capture`]): while Android has captured the pointer of a window and the compositor's pointer is locked to it,
+//!   there is no `PointerMotion`: the movement arrives as [`InputEvent::RelativeMotion`] (raw, unaccelerated, in Android window pixels);
+//!   buttons and scroll stay what they were.
 //! * Scroll: `axis_value120` (wheel, 120 = one detent) or the continuous `axis` (10 units = one detent, touchpads), delivered as
 //!   one [`InputEvent::Scroll`] per `wl_pointer.frame`, in detents, positive = down / right as in Wayland.
 
@@ -19,6 +22,11 @@ pub enum InputEvent {
     PointerEnter { x: f32, y: f32 },
     PointerLeave,
     PointerMotion { x: f32, y: f32 },
+    /// The pointer is locked (`zwp_relative_pointer_v1`, raw `dx_unaccel` / `dy_unaccel`): its movement in window pixels, positive = right / down.
+    /// Also derived from the positions where the compositor cannot lock the pointer (the system decides what to do with it).
+    RelativeMotion { dx: f32, dy: f32 },
+    /// The compositor locked the pointer to the window (`true`) or gave it back (`false`).
+    PointerLock { locked: bool },
     /// `button` is the Linux `BTN_*` code (`BTN_LEFT` 0x110, `BTN_RIGHT` 0x111, `BTN_MIDDLE` 0x112, `BTN_SIDE` 0x113, `BTN_EXTRA` 0x114).
     PointerButton { button: u32, pressed: bool },
     /// Detents: `v` > 0 scrolls down (content moves up), `h` > 0 scrolls right.

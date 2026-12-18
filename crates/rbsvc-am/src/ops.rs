@@ -159,9 +159,24 @@ impl Core {
         user: i32,
         who: Caller,
     ) -> SResult<StartServiceReturn> {
+        self.start_service_as(caller, intent, resolved_type, require_foreground, calling_package, user, who, false)
+    }
+
+    fn start_service_as(
+        &self,
+        caller: Option<&SpIBinder>,
+        intent: Intent,
+        resolved_type: Option<String>,
+        require_foreground: bool,
+        calling_package: &str,
+        user: i32,
+        who: Caller,
+        system_bind: bool,
+    ) -> SResult<StartServiceReturn> {
         let user = self.handle_incoming_user(who, user, false, "startService")?;
+        let what = intent.component.as_ref().map(|c| c.flatten_to_short_string()).unwrap_or_else(|| format!("{:?}", intent.action));
         let (iref, bg) = self.intent_ref(intent, resolved_type);
-        self.run(|st, now, _| {
+        let r = self.run(|st, now, _| {
             let proc = caller_proc(st, caller);
             if caller.is_some() && proc.is_none() {
                 return Err(plain(Status::security(format!(
@@ -173,6 +188,7 @@ impl Core {
             req.require_foreground = require_foreground;
             req.user = user;
             req.from_background = bg;
+            req.system_bind = system_bind;
             match st.pm.start_service(now, req).map_err(perr)? {
                 pm::StartServiceOutcome::Started(c) => {
                     Ok(StartServiceReturn::Started { package: c.package, class: c.class })
@@ -182,7 +198,18 @@ impl Core {
                 pm::StartServiceOutcome::IllegalState(m) => Ok(StartServiceReturn::NotAllowed(m)),
                 pm::StartServiceOutcome::NotAllowedBySystem(m) => Ok(StartServiceReturn::SystemRefused(m)),
             }
-        })
+        });
+        // a refused start is otherwise silent (the app's exception is swallowed more often than not): say so once per call
+        match &r {
+            Ok(StartServiceReturn::Started { package, class }) => {
+                if self.opts.trace {
+                    eprintln!("rbsvc-am: startService {what} from uid {} pid {} ({calling_package}) -> started {package}/{class}", who.uid, who.pid)
+                }
+            }
+            Ok(other) => eprintln!("rbsvc-am: startService {what} from uid {} pid {} ({calling_package}) -> {other:?}", who.uid, who.pid),
+            Err(_) => eprintln!("rbsvc-am: startService {what} from uid {} pid {} ({calling_package}) failed", who.uid, who.pid),
+        }
+        r
     }
 
     pub fn stop_service(&self, caller: Option<&SpIBinder>, intent: Intent, resolved_type: Option<String>, user: i32, who: Caller) -> SResult<i32> {
@@ -261,8 +288,13 @@ impl Core {
         match thread {
             Some(t) => self.bind_service(Some(&t), None, intent, resolved_type, connection, flags, None, calling_package, user, who),
             None => {
-                self.start_service(None, intent, resolved_type, false, calling_package, user, who)?;
-                Ok(BIND_SYSTEM_RETRY)
+                // the process comes up through a start, exempt from the background check (a bind is: AOSP's job scheduler binds apps that
+                // are in the background all the time). A refused start ends the attempt at once instead of being retried for 17 s (the
+                // caller turns `0` into "bind failed": the job backs off).
+                match self.start_service_as(None, intent, resolved_type, false, calling_package, user, who, true)? {
+                    StartServiceReturn::Started { .. } => Ok(BIND_SYSTEM_RETRY),
+                    _ => Ok(0),
+                }
             }
         }
     }
@@ -831,6 +863,38 @@ impl Core {
         });
     }
 
+    /// `IActivityManager.addPackageDependency`: the caller dies with a change of `package` (`killPackageDependents`).
+    pub fn add_package_dependency(&self, pid: i32, package: &str) {
+        self.run(|st, _, _| {
+            st.pkg_deps.entry(pid).or_default().insert(package.to_string());
+        });
+    }
+
+    /// `killPackageDependents` (`ProcessList.killPackageProcessesLSP(package, appId, user, FOREGROUND_APP_ADJ, REASON_DEPENDENCY_DIED)`):
+    /// the processes of `package` and the ones that declared a dependency on it. Returns the pids killed.
+    pub fn kill_package_dependents(&self, package: &str, user: i32) -> Vec<i32> {
+        self.run(|st, now, _| {
+            // forget the dead
+            let alive: HashSet<i32> = st.pm.all_processes().filter(|p| p.pid > 0).map(|p| p.pid).collect();
+            st.pkg_deps.retain(|pid, _| alive.contains(pid));
+            let pids: Vec<i32> = st
+                .pm
+                .all_processes()
+                .filter(|p| {
+                    p.pid > 0
+                        && !p.persistent
+                        && (user < 0 || p.user_id == user)
+                        && (p.packages.contains(package) || st.pkg_deps.get(&p.pid).is_some_and(|d| d.contains(package)))
+                })
+                .map(|p| p.pid)
+                .collect();
+            for &pid in &pids {
+                st.pm.kill_pid(now, pid, pm::EXIT_REASON_DEPENDENCY_DIED, &format!("dep: {package}"));
+            }
+            pids
+        })
+    }
+
     pub fn kill_all_background_processes(&self) {
         self.run(|st, now, _| {
             let pids: Vec<i32> = st
@@ -884,9 +948,14 @@ impl Core {
         self.push(Lane::Binder, Box::new(move |_| drop(w.transact(2, &p, rbbinder::FLAG_ONEWAY))));
     }
 
+    /// `hasActiveInstrumentationLocked(pid)`: the process of `pid` is itself being instrumented.
+    pub fn has_active_instrumentation(&self, pid: i32) -> bool {
+        self.run(|st, _, _| st.pm.process_by_pid(pid).is_some_and(|p| st.instr.contains_key(&p)))
+    }
+
     /// `ActivityManagerService.startInstrumentation` (the shell's `am instrument`): resolve the component, force-stop the target package,
     /// start its process with the instrumentation attached; `bindApplication` then carries the test name, arguments, watcher and UiAutomation connection.
-    pub fn start_instrumentation(&self, class: &rbabi_intent::ComponentName, flags: i32, args: Option<&Bundle>, watcher: Option<&SpIBinder>, connection: Option<&SpIBinder>, user: i32, owner_pid: i32) -> Result<bool, String> {
+    pub fn start_instrumentation(&self, class: &rbabi_intent::ComponentName, flags: i32, args: Option<&Bundle>, watcher: Option<&SpIBinder>, connection: Option<&SpIBinder>, user: i32, owner_pid: i32, source_uid: i32) -> Result<bool, String> {
         let rec = self
             .host
             .packages
@@ -901,13 +970,18 @@ impl Core {
         self.force_stop_package(&rec.target_package, user);
         let handle = self.stores.lock().unwrap().add_bundle(args.cloned().unwrap_or_default());
         let mut core_app = self.stores.lock().unwrap().put_app(&app);
+        if flags & (1 | 4) != 0 {
+            // AMS: disableTestApiChecks = disableHiddenApiChecks || INSTR_FLAG_DISABLE_TEST_API_CHECKS (`am instrument` sets it unless --no-test-api-access)
+            core_app.disable_test_api_checks = true;
+        }
         if flags & 1 != 0 {
             core_app.hidden_api_policy = 0; // INSTR_FLAG_DISABLE_HIDDEN_API_CHECKS: ApplicationInfo.HIDDEN_API_ENFORCEMENT_DISABLED
         }
         let cname = pm::ComponentName::new(class.package_name(), class.class_name());
         let (w, c) = (watcher.cloned(), connection.cloned());
         let (tpkg, cls) = (rec.target_package.clone(), class.clone());
-        Ok(self.run(move |st, now, _| {
+        let app_uid = app.uid;
+        let started = self.run(move |st, now, _| {
             let mut req = pm::StartRequest::new(&core_app, pm::HostingRecord::new(pm::HostingType::Instrumentation, &cname.class));
             if let Some(tp) = rec.target_processes.as_deref().filter(|t| *t != "*" && !t.is_empty()) {
                 req.process_name = tp.split(',').next().unwrap_or(tp).to_string();
@@ -923,9 +997,13 @@ impl Core {
                 proc,
                 Some(pm::InstrumentationInfo { class: cname.clone(), target: core_app.clone(), arguments_handle: handle, watcher: wk, ui_automation: ck, is_sdk_in_sandbox: false }),
             );
-            st.instr.insert(proc, ActiveInstr { class: cls, watcher: w, target_package: tpkg, user });
+            st.instr.insert(proc, ActiveInstr { class: cls, watcher: w, target_package: tpkg, user, app_uid, source_uid });
             true
-        }))
+        });
+        if started {
+            self.host.perms.instrumentation_started(app_uid, source_uid);
+        }
+        Ok(started)
     }
 
     /// `finishInstrumentation(target, resultCode, results)`: the watcher hears `instrumentationFinished`, the target package is force-stopped.
@@ -936,6 +1014,7 @@ impl Core {
             st.instr.remove(&p)
         });
         if let Some(i) = done {
+            self.host.perms.instrumentation_finished(i.app_uid);
             self.notify_instrumentation_finished(&i, code, results);
             self.force_stop_package(&i.target_package, i.user);
         }

@@ -431,7 +431,15 @@ pub fn vpn(sys: &Arc<NetSystem>) -> Table {
     add!("establishVpn", |s, a, r| {
         let cfg = a.typed::<w::VpnConfig>()?.ok_or_else(|| Status::null_pointer("config"))?;
         let c = s.caller("");
-        let h = s.with_core(|k, host| k.cs.establish_vpn(host, &c, cfg.0)).map_err(ne)?;
+        let (class, session) = (cfg.0.user.clone(), cfg.0.session.clone());
+        let res = s.with_core(|k, host| k.cs.establish_vpn(host, &c, cfg.0));
+        // an app's `establish()` that fails is otherwise silent (a null fd or an exception the app swallows): say why
+        match &res {
+            Ok(None) => (s.log)(&format!("establishVpn {class} (session {session:?}) from uid {}: refused (not prepared by this uid, or consent revoked): null fd", c.uid)),
+            Err(e) => (s.log)(&format!("establishVpn {class} (session {session:?}) from uid {}: {e:?}", c.uid)),
+            Ok(Some(_)) => {}
+        }
+        let h = res.map_err(ne)?;
         r.write_no_exception();
         match h {
             None => rbaidl::rt::write_pfd(r, None).map_err(st)?,
@@ -502,12 +510,55 @@ pub fn vpn(sys: &Arc<NetSystem>) -> Table {
         let c = s.caller("");
         r_bool(r, s.with_core(|k, _| k.cs.is_caller_current_always_on_vpn_lockdown_app(&c)))
     });
-    add!("getAppExclusionList", |_, _, r| {
+    add!("setAppExclusionList", |s, a, r| {
+        let (user, pkg) = (a.i32()?, a.str()?);
+        let list = a.strings()?.unwrap_or_default();
+        let c = s.caller("");
+        r_bool(r, s.with_core(|k, host| k.cs.set_app_exclusion_list(host, &c, user, &pkg, list)).map_err(ne)?)
+    });
+    add!("getAppExclusionList", |s, a, r| {
+        let (user, pkg) = (a.i32()?, a.str()?);
+        let c = s.caller("");
+        let v = s.with_core(|k, host| k.cs.get_app_exclusion_list(host, &c, user, &pkg)).map_err(ne)?;
+        r.write_no_exception();
+        rbabi_net::util::write_string_list(r, Some(&v));
+        Ok(())
+    });
+    // `getLegacyVpnInfo(userId)`: null while no legacy (platform profile) VPN runs; Rubisco has none (`startLegacyVpn` is refused)
+    add!("getLegacyVpnInfo", |_, a, r| {
+        let _user = a.i32()?;
         r.write_no_exception();
         r.write_i32(0);
         Ok(())
     });
-    add!("listFromVpnProfileStore", |_, _, r| r_string_array(r, &[]));
+    // `updateLockdownVpn()`: the legacy lockdown profile in the keystore; none can be set, so nothing to start
+    add!("updateLockdownVpn", |_, _, r| r_bool(r, false));
+    add!("putIntoVpnProfileStore", |s, a, r| {
+        let (name, blob) = (a.str()?, a.bytes()?);
+        let c = s.caller("");
+        r_bool(r, s.with_core(|k, _| k.cs.profile_store_put(&c, &name, &blob)))
+    });
+    add!("getFromVpnProfileStore", |s, a, r| {
+        let name = a.str()?;
+        let c = s.caller("");
+        let v = s.with_core(|k, _| k.cs.profile_store_get(&c, &name));
+        r.write_no_exception();
+        r.write_byte_array(v.as_deref());
+        Ok(())
+    });
+    add!("removeFromVpnProfileStore", |s, a, r| {
+        let name = a.str()?;
+        let c = s.caller("");
+        r_bool(r, s.with_core(|k, _| k.cs.profile_store_remove(&c, &name)))
+    });
+    add!("listFromVpnProfileStore", |s, a, r| {
+        let prefix = a.str()?;
+        let c = s.caller("");
+        let v = s.with_core(|k, _| k.cs.profile_store_list(&c, &prefix));
+        r_string_array(r, &v)
+    });
+    // platform VPN profiles (IKEv2/IPsec through `VpnManager.provisionVpnProfile`) are not implemented: provisioning says no
+    add!("provisionVpnProfile", |_, _, r| r_bool(r, false));
     for n in ["startVpnProfile", "startLegacyVpn"] {
         t.push((n, unsupported(sys, "platform VPN profiles are not supported")));
     }

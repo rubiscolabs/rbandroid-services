@@ -5,7 +5,7 @@
 //! | core (`ShellKeyboard`) | D-Bus (shell side exists today unless marked NEW) |
 //! |---|---|
 //! | `bind(token)` | none: the keyboard is the shell, always there; answered at once with `ime_connected(token)` |
-//! | `start_input(editor)` | remembered (package, field type); if the keyboard is up for another layout, `ShowForApp` again |
+//! | `start_input(editor)` | remembered (package, field type); if the keyboard is UP (or was asked for a moment ago) for another layout, `ShowForApp` again; never otherwise (a `startInput` is not a request to show) |
 //! | `show` | `ShowForApp(app_id, purpose)`; `purpose` from `EditorInfo.inputType` (`BridgeIme.purposeOf`) |
 //! | `hide` | `HideForApp(app_id)`, then `ime_window_hidden` |
 //! | signal `Inset(app_id, px)` | `px > 0`: `ime_window_visible(token, px)` (drives the IME inset the app lays out above); `0`: `ime_window_hidden` |
@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rbime::{IcCall, IcResult, ImeToken, InputToken, KeyEvent, RequestId, ShowHideReason, SurroundingText};
 use rbsvc_ime::{ShellKeyboard, StartInput};
@@ -64,6 +64,10 @@ struct State {
     input: Option<InputInfo>,
     /// The keyboard should be up for this app id / purpose (what we last asked the shell for).
     shown: Option<(String, &'static str)>,
+    /// When `shown` was last asked of the shell (the shell's `Inset` for it is on its way until `visible_px` says it is up).
+    shown_at: Option<Instant>,
+    /// Counts the asks: a retry loop belongs to one ask and ends when a newer one (or a hide) comes.
+    show_gen: u64,
     /// The height the shell reported while it is up.
     visible_px: Option<u32>,
     waiters: HashMap<u64, Sender<IcResult>>,
@@ -74,6 +78,7 @@ pub struct KeyboardBridge {
     bus: WeakBus,
     core: Mutex<Option<Arc<dyn ImeCore>>>,
     st: Mutex<State>,
+    me: std::sync::Weak<KeyboardBridge>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -89,7 +94,7 @@ fn uptime_ms() -> i64 {
 
 impl KeyboardBridge {
     pub fn start(cfg: Arc<ShellConfig>, bus: &Bus) -> Arc<KeyboardBridge> {
-        let me = Arc::new(KeyboardBridge { cfg, bus: bus.downgrade(), core: Mutex::new(None), st: Mutex::new(State::default()) });
+        let me = Arc::new_cyclic(|w| KeyboardBridge { cfg, bus: bus.downgrade(), core: Mutex::new(None), st: Mutex::new(State::default()), me: w.clone() });
         let sig = |member: &str| crate::dbus::MatchRule::signal(KEYBOARD_IFACE, member).path(KEYBOARD_PATH);
         let m = Arc::downgrade(&me);
         bus.subscribe(sig(KB_SIG_INSET), move |msg| {
@@ -150,6 +155,36 @@ impl KeyboardBridge {
                 Message::method_call(&self.cfg.shell_name, KEYBOARD_PATH, KEYBOARD_IFACE, KB_SHOW).with_body(vec![Value::s(app_id), Value::s(purpose)]),
             );
         }
+    }
+
+    /// The shell may not have the app's window focused yet when `ShowForApp` arrives (it answers "none is focused; ignored"): ask again, at
+    /// `keyboard_show_retry`, until the shell says the keyboard is up (`Inset`), the core hides it, a newer ask replaces this one, or
+    /// `keyboard_show_pending` ran out. The shell takes a repeated ask for a keyboard that is up as no news.
+    fn retry_show_until_up(&self) {
+        let (me, my_gen, every, until) = (self.me.clone(), lock(&self.st).show_gen, self.cfg.keyboard_show_retry, self.cfg.keyboard_show_pending);
+        if every.is_zero() {
+            return;
+        }
+        let spawned = std::thread::Builder::new().name("kb-show-retry".into()).spawn(move || {
+            let start = Instant::now();
+            loop {
+                std::thread::sleep(every);
+                let Some(kb) = me.upgrade() else { return };
+                if start.elapsed() >= until {
+                    return;
+                }
+                let ask = {
+                    let st = lock(&kb.st);
+                    if st.show_gen != my_gen || st.visible_px.is_some() {
+                        return;
+                    }
+                    st.shown.clone()
+                };
+                let Some((app, purpose)) = ask else { return };
+                kb.send_show(&app, purpose);
+            }
+        });
+        let _ = spawned;
     }
 
     fn send_hide(&self, app_id: &str) {
@@ -217,7 +252,14 @@ impl KeyboardBridge {
     fn on_shell_owner(&self, present: bool) {
         if present {
             // a new shell: ask for the keyboard again if it should be up
-            let want = lock(&self.st).shown.clone();
+            let want = {
+                let mut st = lock(&self.st);
+                let want = st.shown.clone();
+                if want.is_some() {
+                    st.shown_at = Some(Instant::now());
+                }
+                want
+            };
             if let Some((app, purpose)) = want {
                 self.send_show(&app, purpose);
             }
@@ -250,26 +292,46 @@ impl KeyboardBridge {
         Ok(i)
     }
 
+    /// Run `f` on the current input of `app_id`, waiting up to `ShellConfig::keyboard_input_wait` while there is none yet (the field's
+    /// `startInput` is on its way: the shell's keyboard is up before the editor is connected) or its connection is not there yet
+    /// (`NoActiveInput`) or it was replaced under us (`StaleInput`). Any other failure is final.
+    fn with_input<T>(&self, app_id: &str, mut f: impl FnMut(&InputInfo) -> Result<T, String>) -> Result<T, MethodError> {
+        let deadline = Instant::now() + self.cfg.keyboard_input_wait;
+        loop {
+            let err = match self.input_for(app_id) {
+                Ok(i) => match f(&i) {
+                    Ok(v) => return Ok(v),
+                    Err(e) if e.contains("NoActiveInput") || e.contains("StaleInput") => MethodError::failed(e),
+                    Err(e) => return Err(MethodError::failed(e)),
+                },
+                Err(e) => e,
+            };
+            if Instant::now() >= deadline {
+                return Err(err);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn ic(&self, app_id: &str, call: IcCall) -> MethodResult {
-        let i = self.input_for(app_id)?;
         let core = self.core().ok_or_else(|| MethodError::failed("input method service not attached"))?;
-        core.input_call(i.token, call).map_err(MethodError::failed)?;
+        self.with_input(app_id, |i| core.input_call(i.token, call.clone()))?;
         Ok(vec![Value::b(true)])
     }
 
     fn surrounding(&self, app_id: &str, before: i32, after: i32) -> MethodResult {
-        let i = self.input_for(app_id)?;
         let core = self.core().ok_or_else(|| MethodError::failed("input method service not attached"))?;
         let (tx, rx) = channel();
         let me_st = &self.st;
         let mut registered = false;
-        core.input_request(i.token, IcCall::GetSurroundingText { before_length: before.clamp(0, 1000), after_length: after.clamp(0, 1000), flags: 0 }, &mut |id| {
-            if let Some(id) = id {
-                lock(me_st).waiters.insert(id.0, tx.clone());
-                registered = true;
-            }
-        })
-        .map_err(MethodError::failed)?;
+        self.with_input(app_id, |i| {
+            core.input_request(i.token, IcCall::GetSurroundingText { before_length: before.clamp(0, 1000), after_length: after.clamp(0, 1000), flags: 0 }, &mut |id| {
+                if let Some(id) = id {
+                    lock(me_st).waiters.insert(id.0, tx.clone());
+                    registered = true;
+                }
+            })
+        })?;
         if !registered {
             return Err(MethodError::failed("the request was not accepted"));
         }
@@ -287,7 +349,7 @@ impl KeyboardBridge {
     /// The Enter key of an input method: `performEditorAction` with the field's action (`imeOptions`), or a plain
     /// Enter key press for a field with no action (multi-line text).
     fn enter(&self, app_id: &str) -> MethodResult {
-        let i = self.input_for(app_id)?;
+        let i = self.with_input(app_id, |i| Ok(i.clone()))?;
         let action = i.ime_options & 0xff; // EditorInfo.IME_MASK_ACTION
         if action == 0 || action == 1 {
             // IME_ACTION_UNSPECIFIED / IME_ACTION_NONE
@@ -320,18 +382,22 @@ impl ShellKeyboard for KeyboardBridge {
         let reshow = {
             let mut st = lock(&self.st);
             st.input = Some(InputInfo { token: i.input_token, package: i.editor_info.package_name.clone(), input_type: i.editor_info.input_type, ime_options: i.editor_info.ime_options });
-            // a keyboard that is up follows the new field (a password field after a user name, another app's field)
+            // a keyboard that is up follows the new field (a password field after a user name, another app's field). It must really be
+            // up (the shell said so: `visible_px`) or just asked for: a `startInput` alone never raises a keyboard, and `shown` can be
+            // stale (the shell took it down with an `Inset 0` and no `Hidden`, the user opened and closed it in the shell)
+            let up = st.visible_px.is_some() || st.shown_at.is_some_and(|t| t.elapsed() < self.cfg.keyboard_show_pending);
             match st.shown.clone() {
-                Some((old_app, old_purpose)) => {
+                Some((old_app, old_purpose)) if up => {
                     let (app, purpose) = self.current_app(&st);
                     if app != old_app || purpose != old_purpose {
                         st.shown = Some((app.clone(), purpose));
+                        st.shown_at = Some(Instant::now());
                         Some((app, purpose))
                     } else {
                         None
                     }
                 }
-                None => None,
+                _ => None,
             }
         };
         if let Some((app, purpose)) = reshow {
@@ -355,15 +421,20 @@ impl ShellKeyboard for KeyboardBridge {
             let mut st = lock(&self.st);
             let (app, purpose) = self.current_app(&st);
             st.shown = Some((app.clone(), purpose));
+            st.shown_at = Some(Instant::now());
+            st.show_gen += 1;
             (app, purpose)
         };
         self.send_show(&app, purpose);
+        self.retry_show_until_up();
     }
 
     fn hide(&self, _reason: ShowHideReason, _tracker: Option<rbime::TrackerToken>) {
         let (app, token) = {
             let mut st = lock(&self.st);
             let app = st.shown.take().map(|s| s.0).unwrap_or_else(|| self.cfg.app_id_prefix.clone());
+            st.shown_at = None;
+            st.show_gen += 1;
             st.visible_px = None;
             (app, st.ime_token)
         };

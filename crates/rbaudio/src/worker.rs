@@ -143,7 +143,9 @@ impl Drop for StreamWorker {
 }
 
 fn set_fifo(prio: i32) {
-    let param = libc::sched_param { sched_priority: prio };
+    // SAFETY: `sched_param` is plain data (musl's has extra fields: no struct literal).
+    let mut param: libc::sched_param = unsafe { std::mem::zeroed() };
+    param.sched_priority = prio;
     // SAFETY: plain syscall on the current thread; failure is not an error (the process may not be allowed).
     unsafe {
         libc::sched_setscheduler(0, libc::SCHED_FIFO | libc::SCHED_RESET_ON_FORK, &param);

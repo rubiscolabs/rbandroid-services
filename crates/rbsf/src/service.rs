@@ -552,7 +552,9 @@ impl Remotable for LegacyService {
 fn scheduling_policy() -> (i32, i32) {
     // SAFETY: querying our own policy.
     let policy = unsafe { libc::sched_getscheduler(0) };
-    let mut param = libc::sched_param { sched_priority: 0 };
+    // zeroed, not a struct literal: musl's `sched_param` has extra SCHED_SPORADIC fields (aarch64-unknown-linux-musl build)
+    // SAFETY: `sched_param` is plain data; all-zero is valid.
+    let mut param: libc::sched_param = unsafe { std::mem::zeroed() };
     // SAFETY: valid out pointer.
     unsafe { libc::sched_getparam(0, &mut param) };
     (policy.max(0), param.sched_priority)

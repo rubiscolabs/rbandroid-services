@@ -27,6 +27,9 @@ pub struct StartRequest {
     pub isolated: bool,
     /// Custom entry point for isolated processes (`runIsolatedEntryPoint` instead of `bindApplication`).
     pub isolated_entry_point: Option<(String, Vec<String>)>,
+    /// A fixed uid for the isolated process instead of one from the isolated range (`startIsolatedProcess(..., uid, ...)`:
+    /// the WebView relro creators run as `SHARED_RELRO_UID`).
+    pub isolated_uid: Option<Uid>,
     pub abi_override: Option<String>,
 }
 
@@ -41,6 +44,7 @@ impl StartRequest {
             zygote_policy_flags: 0,
             isolated: false,
             isolated_entry_point: None,
+            isolated_uid: None,
             abi_override: None,
         }
     }
@@ -171,7 +175,10 @@ impl ProcessManager {
     fn new_process_record(&mut self, req: &StartRequest) -> Option<ProcId> {
         let app = &req.app;
         let uid = if req.isolated {
-            self.allocate_isolated_uid(user_id_of(app.uid), req.hosting.uses_app_zygote)?
+            match req.isolated_uid {
+                Some(fixed) => fixed,
+                None => self.allocate_isolated_uid(user_id_of(app.uid), req.hosting.uses_app_zygote)?,
+            }
         } else {
             app.uid
         };
@@ -352,6 +359,9 @@ impl ProcessManager {
         }
         // Hidden-API enforcement policy bits (`app.info.getHiddenApiEnforcementPolicy()`).
         runtime_flags |= (info.hidden_api_policy & 3) << ZYGOTE_API_ENFORCEMENT_POLICY_SHIFT;
+        if info.disable_test_api_checks {
+            runtime_flags |= ZYGOTE_DISABLE_TEST_API_ENFORCEMENT_POLICY;
+        }
         // PROPERTY_USE_APP_IMAGE_STARTUP_CACHE defaults to true.
         runtime_flags |= ZYGOTE_USE_APP_IMAGE_STARTUP_CACHE;
 
@@ -412,6 +422,7 @@ impl ProcessManager {
             app_data_dir: info.data_dir.clone(),
             invoke_with: None,
             package_name: info.package_name.clone(),
+            owner_uid: info.uid,
             zygote_policy_flags,
             is_top_app: hosting.is_top_app,
             disabled_compat_changes: Vec::new(),

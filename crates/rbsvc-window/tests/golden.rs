@@ -91,6 +91,9 @@ fn add_to_display_reply_bytes() {
     expected.insets_state.sources = vec![ime];
     expected.insets_state.seq = add.result.insets_state.seq;
     expected.insets_state.privacy_indicator_bounds = add.result.insets_state.privacy_indicator_bounds.clone();
+    // Android's default display shape (no config_mainDisplayShape): the display's rectangle, rotation 0
+    expected.insets_state.display_shape = Some(rbabi_window::insets::DisplayShape { spec: format!("M0,0 L{W},0 L{W},{H} L0,{H} Z"), display_width: W, display_height: H, physical_pixel_display_size_ratio: 1.0, rotation: 0, offset_x: 0, offset_y: 0, scale: 1.0 });
+    assert_eq!(add.result.insets_state.display_shape, expected.insets_state.display_shape);
 
     // the channel is `[1][size][name][1][0][fd][token]`: skip it by its own size
     let mut r = Parcel::from_bytes(add.raw.clone());
@@ -146,6 +149,7 @@ fn relayout_reply_bytes() {
         let mut ime = rbabi_window::insets::InsetsSource::new(3, insets_type::IME);
         ime.flags = rbabi_window::insets::insets_source_flags::INVALID;
         s.sources = vec![ime];
+        s.display_shape = Some(rbabi_window::insets::DisplayShape { spec: format!("M0,0 L{W},0 L{W},{H} L0,{H} Z"), display_width: W, display_height: H, physical_pixel_display_size_ratio: 1.0, rotation: 0, offset_x: 0, offset_y: 0, scale: 1.0 });
         s
     };
     expected.active_controls = Some(InsetsSourceControlArray::default());
@@ -211,6 +215,7 @@ fn display_manager_reply_bytes() {
     e.presentation_deadline_nanos = 15_666_667; // 1e9 / 60.0f32 - 1 ms
     e.brightness_dim = 0.05;
     e.rounded_corners = Some(rbabi_window::insets::RoundedCorners::NONE);
+    e.display_shape = Some(rbabi_window::insets::DisplayShape { spec: format!("M0,0 L{W},0 L{W},{H} L0,{H} Z"), display_width: W, display_height: H, physical_pixel_display_size_ratio: 1.0, rotation: 0, offset_x: 0, offset_y: 0, scale: 1.0 });
     let want = bytes(|p| {
         p.write_no_exception();
         rbabi_window::display::write_display_info_reply_body(p, Some(&e));

@@ -1,2 +1,11 @@
 android/
 target/
+
+# Scratch, caches, locks and temp files of local builds
+/.work/
+
+# Build and tool outputs
+out/
+__pycache__/
+*.pyc
+*.log

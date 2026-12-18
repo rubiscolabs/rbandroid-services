@@ -290,6 +290,19 @@ pub struct DefaultGrant {
     pub whitelist_restricted_permissions: bool,
 }
 
+/// A permission the platform holds for one pinned app although the app's manifest does not request it (Rubisco's analogue
+/// of what Google's Play services does for Google-signed apps: it answers their account queries without `GET_ACCOUNTS`).
+/// The grant applies only while the installed package of that name is signed (currently or in its rotation lineage) by one
+/// of `signer_digests` (the same digests [`SigningInfo`] carries: lower-case hex SHA-256), so an app that merely claims the
+/// package name gets nothing. It is a pure check-time rule: nothing is written to the permission state, `pm revoke` has
+/// nothing to revoke, and it ends when the policy is removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedAppGrant {
+    pub package: String,
+    pub signer_digests: Vec<String>,
+    pub permissions: Vec<String>,
+}
+
 /// Default grant policy hook (`DefaultPermissionGrantPolicy`). Rubisco's policy is [`NoDefaultGrants`]: nothing is
 /// granted until the user (or the integrator) decides.
 pub trait DefaultGrants {
@@ -428,6 +441,8 @@ pub struct PermissionManager {
     /// Snapshot of the flags before the event being processed (`oldState`), for `isNewPermission` rules.
     eval_old: Option<OldView>,
     installer_of_record: BTreeMap<String, String>,
+    /// Permissions held by pinned apps without requesting them ([`PinnedAppGrant`]).
+    pinned_app_grants: Vec<PinnedAppGrant>,
     // ---- misc ----
     effects: Vec<Effect>,
     listeners: BTreeSet<WatcherId>,
@@ -476,6 +491,7 @@ impl PermissionManager {
             privapp_violations: std::cell::RefCell::new(BTreeSet::new()),
             eval_old: None,
             installer_of_record: BTreeMap::new(),
+            pinned_app_grants: vec![],
             effects: vec![],
             listeners: BTreeSet::new(),
             next_request_id: 1,
@@ -1777,6 +1793,11 @@ impl PermissionManager {
         if permission.is_recents() && self.is_known(KnownPackage::Recents, name) {
             return true;
         }
+        // MANAGE_DOCUMENTS is `signature|role` (the role controller of a real system gives it to the file picker); this system has no role controller
+        // and the image's picker (DocumentsUIGoogle) is signed with Google's own key, so the permission goes to the picker by name
+        if permission.is_role() && permission.name() == "android.permission.MANAGE_DOCUMENTS" && self.is_known(KnownPackage::Documenter, name) {
+            return true;
+        }
         if permission.is_module() && pkg.apex_module_name.is_some() {
             return true;
         }
@@ -2241,7 +2262,25 @@ impl PermissionManager {
         true
     }
 
+    /// Replaces the [`PinnedAppGrant`] list (empty = none).
+    pub fn set_pinned_app_grants(&mut self, grants: Vec<PinnedAppGrant>) {
+        self.pinned_app_grants = grants;
+    }
+
+    fn is_pinned_app_grant(&self, pkg: &PackageState, name: &str) -> bool {
+        self.pinned_app_grants.iter().any(|g| {
+            g.package == pkg.package_name
+                && g.permissions.iter().any(|p| p == name)
+                && g.signer_digests.iter().any(|d| {
+                    pkg.signing.signatures.contains(d) || pkg.signing.past_signing_certificates.iter().any(|(p, _)| p == d)
+                })
+        })
+    }
+
     fn is_permission_granted_for(&self, pkg: &PackageState, user_id: i32, name: &str) -> bool {
+        if self.is_pinned_app_grant(pkg, name) {
+            return true;
+        }
         let instant = pkg.user_state(user_id).instant_app;
         if self.is_single_permission_granted(pkg.app_id, user_id, instant, name) {
             return true;
@@ -2256,6 +2295,18 @@ impl PermissionManager {
 
     /// `checkUidPermission(uid, permission)`: `PERMISSION_GRANTED` (0) or `PERMISSION_DENIED` (-1).
     pub fn check_uid_permission(&self, uid_: i32, name: &str) -> i32 {
+        // `UiAutomation.adoptShellPermissionIdentity` (the shell's delegate): the delegate uid is judged as the shell for these permissions
+        if shell_delegate::applies(uid_, name) {
+            let r = self.check_uid_permission_plain(SHELL_UID, name);
+            if r != PERMISSION_GRANTED {
+                eprintln!("rbperm: shell delegate: uid {uid_} asked for {name}: the shell itself does not hold it");
+            }
+            return r;
+        }
+        self.check_uid_permission_plain(uid_, name)
+    }
+
+    fn check_uid_permission_plain(&self, uid_: i32, name: &str) -> i32 {
         let user = uid::get_user_id(uid_);
         if !self.users.contains(&user) {
             return PERMISSION_DENIED;
@@ -2281,6 +2332,11 @@ impl PermissionManager {
     pub fn check_permission(&self, package: &str, name: &str, user_id: i32) -> i32 {
         if !self.users.contains(&user_id) {
             return PERMISSION_DENIED;
+        }
+        if let Some(r) = self.packages.get(package) {
+            if shell_delegate::applies(user_id * 100_000 + r.pkg.app_id, name) {
+                return self.check_uid_permission_plain(SHELL_UID, name);
+            }
         }
         match self.packages.get(package) {
             Some(r) if self.is_permission_granted_for(&r.pkg, user_id, name) => PERMISSION_GRANTED,
@@ -3915,4 +3971,59 @@ fn update_flags_from_api(
     }
     n |= flags & pf::PURPOSE_REVOKED;
     n
+}
+
+
+const SHELL_UID: i32 = 2000;
+
+/// `ActivityManagerService.startDelegateShellPermissionIdentity` (what `UiAutomation.adoptShellPermissionIdentity` calls through the shell's
+/// `IUiAutomationConnection`): for the delegate uid, permission checks are answered as the shell uid, for the listed permissions (`None` = all).
+/// Process-wide, like `ActivityManagerService.mShellPermissionDelegate`.
+pub mod shell_delegate {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    static DELEGATES: Mutex<Option<HashMap<i32, (i32, Option<Vec<String>>)>>> = Mutex::new(None);
+
+    /// `delegator` (the shell) lets `delegate` act as itself for `permissions` (empty list = every permission).
+    pub fn start(delegator: i32, delegate: i32, permissions: &[String]) {
+        eprintln!("rbperm: shell delegate: uid {delegate} acts as shell {delegator} for {} permission(s)", permissions.len());
+        let mut g = DELEGATES.lock().unwrap();
+        g.get_or_insert_with(HashMap::new).insert(delegate, (delegator, if permissions.is_empty() { None } else { Some(permissions.to_vec()) }));
+    }
+
+    /// `stopDelegateShellPermissionIdentity`: every delegation made by `delegator`.
+    pub fn stop(delegator: i32) {
+        if let Some(m) = DELEGATES.lock().unwrap().as_mut() {
+            m.retain(|_, (d, _)| *d != delegator);
+        }
+    }
+
+    pub fn applies(uid: i32, permission: &str) -> bool {
+        match DELEGATES.lock().unwrap().as_ref().and_then(|m| m.get(&uid)) {
+            Some((_, None)) => true,
+            Some((_, Some(l))) => l.iter().any(|p| p == permission),
+            None => false,
+        }
+    }
+
+    static INSTRUMENTED: Mutex<Option<HashMap<i32, i32>>> = Mutex::new(None);
+
+    /// A running instrumentation of `app_uid` that `source_uid` (the shell) started.
+    pub fn instrumentation_start(app_uid: i32, source_uid: i32) {
+        INSTRUMENTED.lock().unwrap().get_or_insert_with(HashMap::new).insert(app_uid, source_uid);
+    }
+    pub fn instrumentation_stop(app_uid: i32) {
+        if let Some(m) = INSTRUMENTED.lock().unwrap().as_mut() {
+            m.remove(&app_uid);
+        }
+    }
+    /// `WindowProcessController.getInstrumentationSourceUid` of the (instrumented) app uid.
+    pub fn instrumentation_source(app_uid: i32) -> Option<i32> {
+        INSTRUMENTED.lock().unwrap().as_ref().and_then(|m| m.get(&app_uid).copied())
+    }
+
+    pub fn adopted(uid: i32) -> Vec<String> {
+        DELEGATES.lock().unwrap().as_ref().and_then(|m| m.get(&uid)).and_then(|(_, l)| l.clone()).unwrap_or_default()
+    }
 }

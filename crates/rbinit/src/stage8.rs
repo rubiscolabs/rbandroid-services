@@ -17,8 +17,16 @@ use std::time::{Duration, Instant};
 use crate::android_fs::AndroidEnv;
 use crate::boot::Opts;
 use crate::logd::Entry;
-use crate::stage5::{as_shell, dump_rbserver, Checks};
+use crate::stage5::{as_shell, as_shell_for, dump_rbserver, Checks};
 use crate::svc::{self, Reaper};
+
+#[path = "stage8_desk.rs"]
+mod desk;
+
+/// The environment of rbserver in desk mode (`--desk`): the directories and fake desktop entries of the Linux side, created now (docs/core/desktop-bridges.md).
+pub(crate) fn desk_env() -> Vec<(String, String)> {
+    desk::rbserver_env()
+}
 
 const SUITE: &str = "com.rubisco.test.suite";
 const PEER: &str = "com.rubisco.test.peer";
@@ -205,6 +213,35 @@ fn drive_storage(env: &AndroidEnv, test: &str, tape: &Tape, c: &mut Checks, _rb0
     std::thread::sleep(Duration::from_secs(1));
 }
 
+/// What the suite app's `steps=webview` reports (`https` only with the network).
+const WEBVIEW_CHECKS: &[&str] = &["webview.create", "webview.package", "webview.renderer", "webview.evaluate", "webview.js_to_java"];
+
+/// 8.10 WebView (docs/SYSTEM.md section 15): a WebView of the REAL provider (the image's Trichrome WebView) in an ordinary app: the update
+/// service answers `waitForAndGetProvider`, the app loads the provider's code and native library with the shared RELRO, the renderer is an
+/// isolated process of the WebView zygote, JavaScript runs and calls back into Java, and with a network a real https page loads.
+fn drive_webview(o: &Opts, env: &AndroidEnv, test: &str, tape: &Tape, c: &mut Checks) {
+    eprintln!("\n=== STAGE 8.10: WebView ({SUITE}): data page, JavaScript, renderer{}", if o.net { ", https://example.com" } else { "" });
+    let m = tape.len();
+    let _ = as_shell(env, &[test, "--device", "/dev/binder", "am", "force-stop", SUITE]);
+    std::thread::sleep(Duration::from_secs(1));
+    let mut args = vec![test, "--device", "/dev/binder", "am", "start", "com.rubisco.test.suite/.MainActivity", "--es", "steps", "webview"];
+    if o.net {
+        args.extend(["--ez", "net", "true"]);
+    }
+    let (rc, out) = as_shell(env, &args);
+    c.check(rc == 0, &format!("start the webview step: {}", out.trim()));
+    let done = tape.wait(m, "DONE webview", 150);
+    c.check(done.is_some(), "the webview step finished");
+    std::thread::sleep(Duration::from_millis(500));
+    shot(env, "suite-webview");
+    let mut expect: Vec<&str> = WEBVIEW_CHECKS.to_vec();
+    if o.net {
+        expect.push("webview.https");
+    }
+    results(tape, m, &expect, c);
+    let _ = as_shell(env, &[test, "--device", "/dev/binder", "am", "force-stop", SUITE]);
+}
+
 /// Print the app's RESULT lines after `from` and count them into `c`; names in `expect` that were never reported are failures.
 fn results(tape: &Tape, from: usize, expect: &[&str], c: &mut Checks) {
     let rs: Vec<(String, bool, String)> = tape
@@ -285,6 +322,30 @@ pub fn stage8(o: &Opts, env: &AndroidEnv, reaper: &Reaper) -> i32 {
         eprintln!("rbinit: ORACLE: suite app not installed");
         return 1;
     }
+    if o.autofill {
+        // real providers from the host (`RB_EXT_APKS`, e.g. KeePassDX): installed like the other external APKs, exercised at the end of the autofill checks
+        for apk in &o.ext_apks {
+            let p = apk.to_str().unwrap();
+            let (rc, out) = as_shell(env, &[inst, "--device", "/dev/binder", "--installer", "com.android.shell", "install", p]);
+            eprintln!("EXT install {p}: rc {rc}: {}", out.lines().last().unwrap_or(""));
+        }
+        if installed_suite && uid >= 10000 {
+            drive_autofill(env, test, &tape, &mut c, rb0);
+        } else {
+            c.check(false, "the suite app is not installed: no autofill checks");
+        }
+        eprintln!("rbinit: STAGE 8 (autofill only): {} check(s) failed", c.bad);
+        return if c.bad == 0 { 0 } else { 1 };
+    }
+    if o.desk {
+        if installed_suite && uid >= 10000 {
+            desk::drive(o, env, test, &tape, &mut c, uid);
+        } else {
+            c.check(false, "the suite app is not installed: no desk checks");
+        }
+        eprintln!("rbinit: STAGE 8 (desk bridges only): {} check(s) failed", c.bad);
+        return if c.bad == 0 { 0 } else { 1 };
+    }
     if installed_suite && uid >= 10000 {
         drive_suite(o, env, test, &tape, &mut c, rb0, uid);
     } else if !o.install_apks.is_empty() {
@@ -292,7 +353,12 @@ pub fn stage8(o: &Opts, env: &AndroidEnv, reaper: &Reaper) -> i32 {
     }
 
     if installed_suite && uid >= 10000 {
+        drive_pip(env, test, &tape, &mut c);
+    }
+
+    if installed_suite && uid >= 10000 {
         drive_storage(env, test, &tape, &mut c, rb0, uid);
+        drive_webview(o, env, test, &tape, &mut c);
     }
 
     if installed_suite && uid >= 10000 {
@@ -339,26 +405,294 @@ pub fn stage8(o: &Opts, env: &AndroidEnv, reaper: &Reaper) -> i32 {
     }
 }
 
+
+// ---------------------------------------------------------------------------------------------------------------- autofill
+
+const AFSVC: &str = "com.rubisco.test.afsvc";
+
+/// The autofill framework end to end (docs/core/autofill.md section 10): a real AutofillManager in the suite app's login form, a real
+/// `AutofillService` APK (datasets, response / dataset authentication, SaveInfo) built offline, the shell's part played through
+/// `rbtest autofill` (the keyboard strip's tap = `choose`, the save prompt's button = `save`).
+fn drive_autofill(env: &AndroidEnv, test: &str, tape: &Tape, c: &mut Checks, _rb0: usize) {
+    eprintln!("\n=== STAGE 8.A: autofill (AutofillManagerService replaced by rbsvc-autofill)");
+    let ctl = |args: &[&str]| -> (i32, String) {
+        let mut a = vec![test, "--device", "/dev/binder", "autofill"];
+        a.extend_from_slice(args);
+        as_shell(env, &a)
+    };
+    let start = |extra: &[&str]| -> (i32, String) {
+        let mut a = vec![test, "--device", "/dev/binder", "am", "start", "com.rubisco.test.suite/.AutofillActivity"];
+        a.extend_from_slice(extra);
+        as_shell(env, &a)
+    };
+    let stop = || {
+        let _ = as_shell(env, &[test, "--device", "/dev/binder", "am", "force-stop", SUITE]);
+        std::thread::sleep(Duration::from_millis(800));
+    };
+    let svc = |cls: &str| format!("{AFSVC}/{AFSVC}.{cls}");
+    let state = |needle: &str| -> bool { ctl(&["state"]).1.contains(needle) };
+    // waits until the control binder's state mentions `needle`
+    let wait_state = |needle: &str, secs: u64| -> bool {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(secs) {
+            if state(needle) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        false
+    };
+
+    // ---- the provider list and the selection rules
+    let (rc, list) = ctl(&["services"]);
+    c.check(rc == 0 && list.contains(&format!("{AFSVC}/{AFSVC}.FillService")) && list.contains("AuthFillService"), &format!("the autofill services of the package manager: {:?}", list.trim()));
+    c.check(!list.contains("OpenService"), "a service without BIND_AUTOFILL_SERVICE is not listed");
+    let (rc, out) = ctl(&["set-service", &svc("OpenService")]);
+    c.check(rc != 0 && out.contains("BIND_AUTOFILL_SERVICE"), &format!("selecting a service without the permission is refused: {}", out.trim()));
+    let (rc, out) = ctl(&["set-service", "no.such.app/.Svc"]);
+    c.check(rc != 0, &format!("selecting a service that does not exist is refused: {}", out.trim()));
+
+    // ---- no provider: the framework says so (the selection is persisted: clear what an earlier run left)
+    let _ = ctl(&["set-service", "none"]);
+    stop();
+    let m0 = tape.len();
+    let (rc, o) = start(&[]);
+    c.check(rc == 0, &format!("start AutofillActivity: {}", o.trim()));
+    let e = tape.wait(m0, "AF state", 40);
+    c.check(e.as_ref().is_some_and(|e| e.msg.contains("enabled=false") && e.msg.contains("hasEnabledService=false")), &format!("no autofill service: the app sees autofill disabled: {:?}", e.map(|e| e.msg)));
+
+    // ---- a plain provider with two datasets
+    let (rc, out) = ctl(&["set-service", &svc("FillService")]);
+    c.check(rc == 0, &format!("set-service FillService: {}", out.trim()));
+    stop();
+    let m1 = tape.len();
+    let _ = start(&[]);
+    let e = tape.wait(m1, "AF state", 40);
+    c.check(e.as_ref().is_some_and(|e| e.msg.contains("enabled=true") && e.msg.contains("hasEnabledService=false") && e.msg.contains(&format!("service=ComponentInfo{{{AFSVC}/"))), &format!("AutofillManager enabled, service component {AFSVC} (hasEnabledAutofillServices is about the app itself: false): {:?}", e.map(|e| e.msg)));
+    let fill = tape.wait(m1, "FILL request=", 60);
+    c.check(fill.as_ref().is_some_and(|e| e.tag == "RbAfSvc" && e.msg.contains("activity=com.rubisco.test.suite/.AutofillActivity")), &format!("onFillRequest reached the service app: {:?}", fill.as_ref().map(|e| e.msg.clone())));
+    if let Some(f) = &fill {
+        let nodes: i64 = field(&f.msg, "nodes=").unwrap_or(0);
+        c.check(nodes >= 4 && f.msg.contains("windows=1") && f.msg.contains("contexts=1"), &format!("the service read the assist structure through OUR channel: {}", f.msg));
+    }
+    let fields = tape.wait(m1, "FILL fields", 10);
+    c.check(
+        fields.as_ref().is_some_and(|e| e.msg.contains("hints=username") && e.msg.contains("hints=password") && e.msg.contains("focused=true") && e.msg.contains("idEntry=")),
+        &format!("hints, focus and ids of the two fields in the structure: {:?}", fields.map(|e| e.msg)),
+    );
+    let got = wait_state("items=[\"alice\", \"bob\"]", 30);
+    c.check(got, "the shell was offered the two datasets (alice, bob)");
+    let _ = shot(env, "autofill-offered");
+    let (rc, out) = ctl(&["choose", "0", "1"]);
+    c.check(rc == 0, &format!("the user picks the second row: {}", out.trim()));
+    let filled = tape.wait(m1, "AF filled user=bob pass=bob-secret", 30);
+    c.check(filled.is_some(), "AutofillManager.autofill() put the dataset into the two EditTexts (user=bob, pass=bob-secret)");
+    let _ = shot(env, "autofill-filled");
+
+    // ---- typing a new credential and logging in: the save prompt, then the service's onSaveRequest
+    stop();
+    let m2 = tape.len();
+    let _ = start(&["--es", "type", "user:dave,pass:hunter2", "--ez", "commit", "true"]);
+    let ok = wait_state("save prompt session", 60);
+    c.check(ok, "committing the form with new values asked the shell to save them");
+    let _ = shot(env, "autofill-save-prompt");
+    let (rc, _) = ctl(&["save", "yes"]);
+    c.check(rc == 0, "the user accepts saving");
+    let saved = tape.wait(m2, "SAVE user=dave pass=hunter2", 30);
+    c.check(saved.as_ref().is_some_and(|e| e.tag == "RbAfSvc"), &format!("onSaveRequest carried the typed values in the structure: {:?}", saved.map(|e| e.msg)));
+
+    // ---- a response that needs authentication
+    let (rc, _) = ctl(&["set-service", &svc("AuthFillService")]);
+    c.check(rc == 0, "set-service AuthFillService");
+    stop();
+    let m3 = tape.len();
+    let _ = start(&[]);
+    c.check(wait_state("items=[\"Unlock the vault\"]", 60), "the unlock row is what the shell offers");
+    let (rc, _) = ctl(&["choose", "0", "0"]);
+    c.check(rc == 0, "the user taps unlock");
+    let auth = tape.wait(m3, "AUTH kind=response", 40);
+    c.check(auth.as_ref().is_some_and(|e| e.msg.contains("structure=1 windows")), &format!("the authentication activity got the structure in the fill-in intent: {:?}", auth.map(|e| e.msg)));
+    let an = tape.wait(m3, "AUTH nodes=", 10);
+    c.check(an.as_ref().is_some_and(|e| field(&e.msg, "nodes=").unwrap_or(0) >= 4 && !e.msg.contains("user=null") && !e.msg.contains("pass=null")), &format!("... and could read both fields: {:?}", an.map(|e| e.msg)));
+    c.check(wait_state("items=[\"carol\"]", 40), "the response returned by the authentication activity (EXTRA_AUTHENTICATION_RESULT) is offered");
+    let (rc, _) = ctl(&["choose", "0", "0"]);
+    c.check(rc == 0, "the user picks carol");
+    c.check(tape.wait(m3, "AF filled user=carol pass=carol-secret", 30).is_some(), "the dataset of the authenticated response filled the form");
+
+    // ---- a dataset that needs authentication
+    let (rc, _) = ctl(&["set-service", &svc("DsAuthFillService")]);
+    c.check(rc == 0, "set-service DsAuthFillService");
+    stop();
+    let m4 = tape.len();
+    let _ = start(&[]);
+    c.check(wait_state("items=[\"alice (locked)\", \"bob\"]", 60), "the locked dataset and the plain one are offered");
+    let (rc, _) = ctl(&["choose", "0", "0"]);
+    c.check(rc == 0, "the user taps the locked dataset");
+    c.check(tape.wait(m4, "AUTH kind=dataset", 40).is_some(), "dataset authentication started the activity");
+    c.check(tape.wait(m4, "AF filled user=alice@example.org pass=unlocked-secret", 30).is_some(), "the dataset returned by the authentication activity filled the form");
+
+    // ---- provider switched off again
+    let (rc, _) = ctl(&["set-service", "none"]);
+    c.check(rc == 0, "set-service none");
+    stop();
+    let m5 = tape.len();
+    let _ = start(&[]);
+    let e = tape.wait(m5, "AF state", 40);
+    c.check(e.as_ref().is_some_and(|e| e.msg.contains("enabled=false")), "after the selection is cleared autofill is off again");
+    // ---- Credential Manager: getCredential / createCredential through a CredentialProviderService app and its entry activities
+    eprintln!("\n=== STAGE 8.B: Credential Manager (rbsvc-autofill `credential`)");
+    let cred_start = |extra: &[&str]| -> (i32, String) {
+        let mut a = vec![test, "--device", "/dev/binder", "am", "start", "com.rubisco.test.suite/.CredentialActivity"];
+        a.extend_from_slice(extra);
+        as_shell(env, &a)
+    };
+    let cred_state = |needle: &str, secs: u64| -> bool {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(secs) {
+            if ctl(&["credential-state"]).1.contains(needle) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        false
+    };
+    let (rc, _) = ctl(&["credential-enable", ""]);
+    c.check(rc == 0, "no credential provider enabled");
+    stop();
+    let mc0 = tape.len();
+    let _ = cred_start(&[]);
+    let e = tape.wait(mc0, "CRED GET ERROR", 60);
+    c.check(e.as_ref().is_some_and(|e| e.msg.contains("TYPE_NO_CREDENTIAL")), &format!("getCredential with no provider: TYPE_NO_CREDENTIAL reaches the app: {:?}", e.map(|e| e.msg)));
+    let prov = "com.rubisco.test.credprov/com.rubisco.test.credprov.CredProvider";
+    let (rc, _) = ctl(&["credential-enable", prov]);
+    c.check(rc == 0, "the test credential provider is enabled");
+    stop();
+    let mc1 = tape.len();
+    let _ = cred_start(&[]);
+    c.check(cred_state("selector=Some(", 60), "the entries of the provider reached the selector");
+    let begin = tape.wait(mc1, "BEGIN_GET caller=com.rubisco.test.suite", 10);
+    c.check(begin.as_ref().is_some_and(|e| e.tag == "RbCredProv" && e.msg.contains("signing=true") && e.msg.contains("options=1")), &format!("onBeginGetCredential carried the caller and its signing info: {:?}", begin.map(|e| e.msg)));
+    let _ = shot(env, "credential-selector");
+    let (rc, _) = ctl(&["credential-pick", "0", "0"]);
+    c.check(rc == 0, "the user picks the entry");
+    let entry = tape.wait(mc1, "ENTRY request=caller=com.rubisco.test.suite", 40);
+    c.check(entry.is_some(), &format!("the provider's entry activity started with the GetCredentialRequest: {:?}", entry.map(|e| e.msg)));
+    let res = tape.wait(mc1, "CRED GET RESULT", 40);
+    c.check(res.as_ref().is_some_and(|e| e.msg.contains("TYPE_PASSWORD_CREDENTIAL") && e.msg.contains("id=alice@example.org") && e.msg.contains("password=correct-horse")), &format!("the credential returned by the provider's activity reached the app: {:?}", res.map(|e| e.msg)));
+    stop();
+    let mc2 = tape.len();
+    let _ = cred_start(&["--es", "mode", "create"]);
+    c.check(cred_state("selector=Some(", 60), "createCredential: the create entry reached the selector");
+    let (rc, _) = ctl(&["credential-pick", "0", "0"]);
+    c.check(rc == 0, "the user picks \"save\"");
+    let cr = tape.wait(mc2, "CREATE type=android.credentials.TYPE_PASSWORD_CREDENTIAL id=dave@example.org password=hunter2", 40);
+    c.check(cr.is_some(), "the provider's create activity got the password to save");
+    let crr = tape.wait(mc2, "CRED CREATE RESULT ok", 40);
+    c.check(crr.is_some(), "createCredential completed in the app");
+    let (_, cst) = ctl(&["credential-state"]);
+    eprintln!("--- credential service log:\n{cst}");
+    let (rc, _) = ctl(&["credential-enable", ""]);
+    c.check(rc == 0, "credential providers cleared");
+
+    // ---- a real provider from F-Droid, when it was installed: KeePassDX (no database is open, so it answers with its own unlock)
+    const KEEPASS: &str = "com.kunzisoft.keepass.libre";
+    let (_, list) = ctl(&["services"]);
+    if let Some(line) = list.lines().find(|l| l.starts_with(&format!("{KEEPASS}/"))) {
+        let comp = line.split('\t').next().unwrap_or("").to_string();
+        let (rc, out) = ctl(&["set-service", &comp]);
+        c.check(rc == 0, &format!("a real AutofillService (KeePassDX) is selectable: {comp}: {}", out.trim()));
+        stop();
+        let m6 = tape.len();
+        let _ = start(&[]);
+        let e = tape.wait(m6, "AF state", 40);
+        c.check(e.as_ref().is_some_and(|e| e.msg.contains("enabled=true") && e.msg.contains(&format!("service=ComponentInfo{{{KEEPASS}/"))), &format!("the app sees KeePassDX as the service: {:?}", e.map(|e| e.msg)));
+        let bound = wait_state(&format!("onFillRequest {KEEPASS}"), 90);
+        c.check(bound, "KeePassDX was bound and got the fill request with the real structure");
+        // the lines of the service log after the bind of KeePassDX: its answer (an authentication response: no database is open)
+        let after_bind = |st: &str| -> Vec<String> { st.lines().skip_while(|l| !l.contains(&format!("onFillRequest {KEEPASS}"))).map(str::to_string).collect() };
+        let t0 = Instant::now();
+        let mut st = String::new();
+        while t0.elapsed() < Duration::from_secs(60) {
+            st = ctl(&["state"]).1;
+            if after_bind(&st).iter().any(|l| l.contains("response for session")) {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        let resp = after_bind(&st).into_iter().find(|l| l.contains("response for session")).unwrap_or_default();
+        c.check(!resp.is_empty(), &format!("KeePassDX answered: {resp:?}"));
+        c.check(resp.contains("auth=true") && !resp.contains("unreadable"), "KeePassDX's response (a RemoteViews with an ashmem bitmap, authentication) was read whole");
+        let _ = shot(env, "autofill-keepassdx");
+        for l in st.lines().filter(|l| l.contains("response for session") || l.contains("last-set") || l.contains("authenticate")) {
+            eprintln!("  KEEPASSDX {l}");
+        }
+        let poll = |what: &str, secs: u64| -> bool {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(secs) {
+                if after_bind(&ctl(&["state"]).1).iter().any(|l| l.contains(what)) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            false
+        };
+        let offered = poll("suggestion(s) session", 30);
+        c.check(offered, "the shell is offered KeePassDX's unlock row");
+        if offered {
+            let (rc, _) = ctl(&["choose", "0", "0"]);
+            c.check(rc == 0, "the user taps KeePassDX's unlock row");
+            c.check(poll("authenticate session", 30), "its authentication IntentSender was launched");
+            std::thread::sleep(Duration::from_secs(6));
+            let _ = shot(env, "autofill-keepassdx-unlock");
+        }
+    } else {
+        eprintln!("  (KeePassDX not installed: RB_EXT_APKS=android/work/af-real/keepassdx/*.apk adds the real-provider checks)");
+    }
+    let (_, st) = ctl(&["state"]);
+    eprintln!("--- autofill service log:\n{st}");
+}
+
 /// Oracle mode, conformance level (docs/ORACLE.md section 4): `/rbs/cts-plan.txt` lines `install PATH` and `instrument NAME TIMEOUT COMPONENT CLASS [ARGS...]`;
 /// the raw `am instrument -w -r` output of each goes to `/out/cts-NAME.raw` (parsed on the host by tools/oracle/cts-parse.py).
 fn oracle_cts(env: &AndroidEnv, test: &str, inst: &str) {
     let Ok(plan) = std::fs::read_to_string("/rbs/cts-plan.txt") else {
         return;
     };
+    // SystemUI's WM shell crash-loops on our stack (DisplayAreaOrganizer.registerOrganizer hands it no DisplayAreaInfo: SplitStatusBarHider NPE,
+    // thousands of restarts that starve a long run, docs/ORACLE.md 8). CTS does not need it: switch it off for the run (`oracle_cts_keep_systemui` in the plan keeps it)
+    if !plan.lines().any(|l| l.trim() == "keep-systemui") {
+        let (rc, out) = as_shell(env, &[test, "--device", "/dev/binder", "pm", "disable", "com.android.systemui"]);
+        eprintln!("ORACLE-CTS pm disable com.android.systemui: rc {rc} {}", out.lines().last().unwrap_or(""));
+        let _ = as_shell(env, &[test, "--device", "/dev/binder", "am", "force-stop", "com.android.systemui"]);
+    }
+    if plan.lines().any(|l| l.trim() == "start-systemui") {
+        // nobody starts SystemUI in this rig: start it the way the system does, to exercise its WM shell (DisplayAreaOrganizer, TaskOrganizer)
+        let (rc, out) = as_shell(env, &[test, "--device", "/dev/binder", "am", "startservice", "com.android.systemui/.SystemUIService"]);
+        eprintln!("ORACLE-CTS start systemui: rc {rc} {}", out.lines().last().unwrap_or(""));
+        std::thread::sleep(Duration::from_secs(20));
+    }
     for l in plan.lines() {
         let w: Vec<&str> = l.split_whitespace().collect();
         match w.as_slice() {
             ["install", path, ..] => {
                 let t = Instant::now();
-                let (rc, out) = as_shell(env, &[inst, "--device", "/dev/binder", "--installer", "com.android.shell", "install", path]);
+                let (rc, out) = as_shell_for(env, &[inst, "--device", "/dev/binder", "--installer", "com.android.shell", "install", path], 120);
                 eprintln!("ORACLE-CTS install {path}: rc {rc} {:.1}s {}", t.elapsed().as_secs_f32(), out.lines().last().unwrap_or(""));
+            }
+            // `shell COMMAND...`: a diagnostic `sh -c` as the shell user, its output goes to the console (tools/oracle/cts-ours.py --shell)
+            ["shell", rest @ ..] => {
+                let t = Instant::now();
+                let cmd = rest.join(" ");
+                let (rc, out) = as_shell_for(env, &["/system/bin/sh", "-c", &cmd], 90);
+                eprintln!("ORACLE-SHELL {cmd}: rc {rc} {:.1}s\n{}\nORACLE-SHELL-END", t.elapsed().as_secs_f32(), out.trim_end());
             }
             ["instrument", name, secs, comp, class, rest @ ..] => {
                 let t = Instant::now();
                 let mut a: Vec<&str> = vec!["/system/bin/timeout", "-s", "KILL", secs, test, "--device", "/dev/binder", "am", "instrument", "-w", "-r", "-e", "class", class];
                 a.extend_from_slice(rest);
                 a.push(comp);
-                let (rc, out) = as_shell(env, &a);
+                // the watchdog covers the class (`timeout` inside it is the first line of defence, the group kill the second)
+                let (rc, out) = as_shell_for(env, &a, secs.parse::<u32>().unwrap_or(150) + 30);
                 let _ = std::fs::write(format!("/out/cts-{name}.raw"), &out);
                 eprintln!("ORACLE-CTS instrument {name} {class}: rc {rc} {:.1}s {} bytes", t.elapsed().as_secs_f32(), out.len());
             }
@@ -742,9 +1076,15 @@ fn drive_ext(o: &Opts, env: &AndroidEnv, test: &str, tape: &Tape, rb0: usize, ap
     if o.net {
         watch_network_app(o, env, tape, m, pkg, if pkg == "org.fdroid.fdroid" { o.stage7_secs } else { 12 });
     }
-    for (x, y) in [(180, 2230), (540, 2230), (900, 2230), (540, 1100), (540, 400)] {
-        let _ = as_shell(env, &[test, "--device", "/dev/binder", "input", "tap", &x.to_string(), &y.to_string()]);
-        std::thread::sleep(Duration::from_millis(1500));
+    // `--app-script PKG=STEP;...`: what a user does in this app (browse, type, scroll); the generic five taps otherwise
+    let script = o.app_scripts.iter().find_map(|s| s.strip_prefix(&format!("{pkg}=")));
+    if let Some(script) = script {
+        run_app_script(env, test, pkg, script);
+    } else {
+        for (x, y) in [(180, 2230), (540, 2230), (900, 2230), (540, 1100), (540, 400)] {
+            let _ = as_shell(env, &[test, "--device", "/dev/binder", "input", "tap", &x.to_string(), &y.to_string()]);
+            std::thread::sleep(Duration::from_millis(1500));
+        }
     }
     if o.net {
         shot(env, &format!("{pkg}-after-taps"));
@@ -761,6 +1101,79 @@ fn drive_ext(o: &Opts, env: &AndroidEnv, test: &str, tape: &Tape, rb0: usize, ap
         eprintln!("  [rbserver] {}", &l[..l.len().min(200)]);
     }
     let _ = as_shell(env, &[test, "--device", "/dev/binder", "am", "force-stop", pkg]);
+}
+
+/// The steps of an `--app-script`: `tap:X,Y`, `swipe:X1,Y1,X2,Y2`, `key:CODE`, `text:STR`, `wait:SECS`, `shot:NAME` (the shot is saved as `PKG-NAME`),
+/// `ctl:LINE` (a line for rbserver's `--insets-ctl` file), `am:ARGS` (`rbtest am ARGS`).
+fn run_app_script(env: &AndroidEnv, test: &str, pkg: &str, script: &str) {
+    for step in script.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let (cmd, arg) = step.split_once(':').unwrap_or((step, ""));
+        let nums: Vec<String> = arg.split(',').map(|x| x.trim().to_string()).collect();
+        eprintln!("  app-script {pkg}: {step}");
+        match cmd {
+            "tap" if nums.len() == 2 => {
+                let _ = as_shell(env, &[test, "--device", "/dev/binder", "input", "tap", &nums[0], &nums[1]]);
+            }
+            "swipe" if nums.len() == 4 => {
+                let _ = as_shell(env, &[test, "--device", "/dev/binder", "input", "swipe", &nums[0], &nums[1], &nums[2], &nums[3]]);
+            }
+            "key" => {
+                let _ = as_shell(env, &[test, "--device", "/dev/binder", "input", "key", arg]);
+            }
+            "text" => {
+                let _ = as_shell(env, &[test, "--device", "/dev/binder", "input", "text", arg]);
+            }
+            "wait" => std::thread::sleep(Duration::from_secs(arg.parse().unwrap_or(1))),
+            "shot" => {
+                shot(env, &format!("{pkg}-{arg}"));
+            }
+            // `ctl:rotation 90` / `ctl:keyboard 600` / `ctl:transient show`: a line for rbserver's `--insets-ctl /data/local/tmp/insets-ctl` (docs/core/rbshell.md 5.8)
+            "ctl" => {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(env.host("/data/local/tmp/insets-ctl")) {
+                    let _ = writeln!(f, "{arg}");
+                }
+            }
+            // `cp:HOSTFILE=/guest/path`: a file of this machine put into the guest (a video for a player, 0644)
+            "cp" => {
+                if let Some((from, to)) = arg.split_once('=') {
+                    let dest = env.host(to);
+                    if let Some(d) = dest.parent() {
+                        let _ = std::fs::create_dir_all(d);
+                    }
+                    let r = std::fs::copy(from, &dest);
+                    eprintln!("  app-script {pkg}: cp {from} -> {to}: {:?}", r.map(|n| format!("{n} bytes")));
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o666));
+                }
+            }
+            // `pip:expand` / `pip:close` / `pip:action 0` / `pip:stash 1` / `pip:request` / `pip:hide`: a line for rbserver's `--pip-ctl /data/local/tmp/rbpip.ctl`
+            "pip" => {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(env.host("/data/local/tmp/rbpip.ctl")) {
+                    let _ = writeln!(f, "pip {arg}");
+                }
+            }
+            // `rbtest:appops set-mode 92 10123 pkg 0`: `rbtest ARGS` as the shell
+            "rbtest" => {
+                let mut v = vec![test, "--device", "/dev/binder"];
+                v.extend(arg.split_whitespace());
+                let (rc, out) = as_shell(env, &v);
+                eprintln!("  app-script {pkg}: rbtest rc {rc} {}", out.lines().last().unwrap_or(""));
+            }
+            // `am:start com.x/.Main --ez edge true`: `rbtest am ...` as the shell (new launches with extras, force-stop)
+            "am" => {
+                let mut v = vec![test, "--device", "/dev/binder", "am"];
+                v.extend(arg.split_whitespace());
+                let (rc, out) = as_shell(env, &v);
+                eprintln!("  app-script {pkg}: am rc {rc} {}", out.lines().last().unwrap_or(""));
+            }
+            other => eprintln!("  app-script {pkg}: unknown step {other:?}"),
+        }
+        if !matches!(cmd, "wait" | "shot" | "ctl") {
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+    }
 }
 
 /// Ask rbserver's compositor for a readback (`RB_SF_DUMP`, `rbserver::framedump`) and copy the PNGs to `/out/shots/NAME/`
@@ -966,7 +1379,7 @@ fn mono_ns() -> i64 {
 /// Stage 9: the interactive "show" stage (`tools/host/rbandroid-show.sh`, docs/NATIVE.md "Show"). Real services (stage >= 5), provisioning,
 /// the `--ext-apk`s that are not installed yet, a launch of every `--app`, then it keeps running until the sandbox is killed (Ctrl-C of
 /// the launcher) or `--keep S` ends it. While running it executes the lines appended to `/out/cmd` (`launch PKG[/Class]`, `stop PKG`,
-/// `install /rbs/ext/x.apk`), so more apps can be started without restarting the sandbox.
+/// `install /rbs/ext/x.apk`, `install-multiple A B ...`, `install-bundle PATH`), so more apps can be started without restarting the sandbox.
 pub fn stage9(o: &Opts, env: &AndroidEnv, _reaper: &Reaper) -> i32 {
     let (Some(test), Some(inst)) = (&o.rbtest, &o.rbpm_install) else {
         eprintln!("rbinit: stage 9 needs --rbtest and --rbpm-install");
@@ -989,6 +1402,31 @@ pub fn stage9(o: &Opts, env: &AndroidEnv, _reaper: &Reaper) -> i32 {
         let (rc, out) = as_shell(env, &[inst, "--device", "/dev/binder", "--installer", "com.android.shell", "install", p]);
         eprintln!("SHOW install {p}: rc {rc} in {:.1}s: {}", t.elapsed().as_secs_f32(), out.lines().last().unwrap_or(""));
     }
+    // bundles (base + splits in ONE session); the (ext_apks.len() + j)-th `--app` names the j-th bundle's package
+    for (j, b) in o.ext_bundles.iter().enumerate() {
+        let p = b.to_str().unwrap();
+        if let Some(pkg) = o.apps.get(o.ext_apks.len() + j).map(|a| a.split('/').next().unwrap_or(a)) {
+            if installed(pkg) {
+                eprintln!("SHOW {p}: {pkg} is installed already");
+                continue;
+            }
+        }
+        let t = Instant::now();
+        let mut a = vec![inst, "--device", "/dev/binder", "--installer", "com.android.shell"];
+        a.extend(o.install_args.iter().map(|s| s.as_str()));
+        a.extend(["install-bundle", p]);
+        let (rc, out) = as_shell(env, &a);
+        for l in out.lines().filter(|l| !l.trim().is_empty()) {
+            eprintln!("SHOW bundle {l}");
+        }
+        eprintln!("SHOW install-bundle {p}: rc {rc} in {:.1}s: {}", t.elapsed().as_secs_f32(), out.lines().last().unwrap_or(""));
+    }
+    for g in &o.grants {
+        if let Some((pkg, perm)) = g.split_once(':') {
+            let (rc, out) = as_shell(env, &[test, "--device", "/dev/binder", "pm", "grant", pkg, perm]);
+            eprintln!("SHOW grant {pkg} {perm}: rc {rc} {}", out.trim());
+        }
+    }
     let launch = |what: &str| {
         let mut a = vec![test, "--device", "/dev/binder", "am", "launch", what];
         a.extend(o.launch_extra.iter().map(|s| s.as_str()));
@@ -999,6 +1437,9 @@ pub fn stage9(o: &Opts, env: &AndroidEnv, _reaper: &Reaper) -> i32 {
         launch(app);
     }
     eprintln!("rbinit: SHOW READY after {:.1}s ({} app(s) launched); running until killed", t0.elapsed().as_secs_f32(), o.apps.len());
+    // the control socket of the production sandbox (docs/INTEGRATION.md 3.3): `rbandroid install|remove|list|shell` on the host talk to it
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let cmd_loop = || -> i32 {
     let cmd = std::path::Path::new("/out/cmd");
     let mut seen = 0usize;
     loop {
@@ -1011,15 +1452,61 @@ pub fn stage9(o: &Opts, env: &AndroidEnv, _reaper: &Reaper) -> i32 {
                 let (verb, arg) = l.trim().split_once(' ').unwrap_or((l.trim(), ""));
                 match verb {
                     "launch" if !arg.is_empty() => launch(arg),
+                    // `open PKG|- URI`: ACTION_VIEW in that app (or the default one), from an Android app's `.desktop` entry on the host desktop
+                    "open" if !arg.is_empty() => {
+                        let w: Vec<&str> = arg.split_whitespace().collect();
+                        if let [pkg, uri] = w[..] {
+                            let (rc, out) = as_shell(env, &[test, "--device", "/dev/binder", "am", "view", pkg, uri]);
+                            eprintln!("SHOW open {uri} in {pkg}: rc {rc} {}", out.trim());
+                        }
+                    }
                     "stop" if !arg.is_empty() => {
                         as_shell(env, &[test, "--device", "/dev/binder", "am", "force-stop", arg]);
                     }
-                    "install" if !arg.is_empty() => {
-                        as_shell(env, &[inst, "--device", "/dev/binder", "--installer", "com.android.shell", "install", arg]);
+                    // `install /rbs/ext/x.apk`, `install-multiple /rbs/ext/a.apk /rbs/ext/b.apk ...`, `install-bundle DIR|X.apkm|...`
+                    "install" | "install-multiple" | "install-bundle" if !arg.is_empty() => {
+                        let t = Instant::now();
+                        let mut a = vec![inst, "--device", "/dev/binder", "--installer", "com.android.shell"];
+                        a.extend(o.install_args.iter().map(|s| s.as_str()));
+                        a.push(verb);
+                        a.extend(arg.split_whitespace());
+                        let (rc, out) = as_shell(env, &a);
+                        for l in out.lines().filter(|l| !l.trim().is_empty()) {
+                            eprintln!("SHOW {verb} {l}");
+                        }
+                        eprintln!("SHOW {verb} {arg}: rc {rc} in {:.1}s", t.elapsed().as_secs_f32());
                     }
                     // tools/bench: `am|input|sh ID ARGS...` runs rbtest am/input (or a shell script) as the shell uid and reports
                     // `BENCH-CMD ID t0=<ns> t1=<ns> rc=N` (CLOCK_MONOTONIC, the clock of rbsf's SFSTAT lines) + `BENCH-OUT ID line` per output line
-                    "am" | "input" | "sh" if arg.split_once(' ').is_some_and(|(id, a)| !id.is_empty() && !a.is_empty()) => {
+                    // docs/GOOGLE.md: a screenshot of every window (`shot NAME` -> /out/shots/NAME/*.png) and the package manager's tool
+                    // (`inst ID info|sig|list ARGS`, rbpm-install) as the shell uid, reported like the lines below
+                    "shot" if !arg.is_empty() => {
+                        shot(env, arg);
+                    }
+                    "inst" if arg.split_once(' ').is_some_and(|(id, a)| !id.is_empty() && !a.is_empty()) => {
+                        let (id, a) = arg.split_once(' ').unwrap();
+                        let mut v = vec![inst, "--device", "/dev/binder", "--installer", "com.android.shell"];
+                        v.extend(a.split_whitespace());
+                        let t0 = mono_ns();
+                        let (rc, out) = as_shell(env, &v);
+                        eprintln!("BENCH-CMD {id} t0={t0} t1={} rc={rc}", mono_ns());
+                        for l in out.lines().filter(|l| !l.trim().is_empty()) {
+                            eprintln!("BENCH-OUT {id} {l}");
+                        }
+                    }
+                    // `rsh ID CMD...`: a shell as ROOT of the Android root (diagnostics: /proc/PID/task/*/{wchan,stack}, `kill -3 PID`), same BENCH-OUT lines
+                    "rsh" if arg.split_once(' ').is_some_and(|(id, a)| !id.is_empty() && !a.is_empty()) => {
+                        let (id, a) = arg.split_once(' ').unwrap();
+                        let (rc, out) = match svc::run_in_root(&env.cfg.root, &["/system/bin/sh", "-c", a], &env.env, 0, 0, &[]) {
+                            Ok((st, out)) => (st, out),
+                            Err(e) => (-1, format!("{e}")),
+                        };
+                        eprintln!("BENCH-CMD {id} rc={rc}");
+                        for l in out.lines().filter(|l| !l.trim().is_empty()) {
+                            eprintln!("BENCH-OUT {id} {l}");
+                        }
+                    }
+                    "am" | "input" | "pm" | "account" | "location" | "sh" if arg.split_once(' ').is_some_and(|(id, a)| !id.is_empty() && !a.is_empty()) => {
                         let (id, a) = arg.split_once(' ').unwrap();
                         let words: Vec<&str> = a.split_whitespace().collect();
                         let t0 = mono_ns();
@@ -1036,6 +1523,14 @@ pub fn stage9(o: &Opts, env: &AndroidEnv, _reaper: &Reaper) -> i32 {
                             eprintln!("BENCH-OUT {id} {l}");
                         }
                     }
+                    // `logd NEEDLE`: every logcat entry (of any app / service) whose tag or message contains NEEDLE, as `LOGD <line>` (hardware bridge tests:
+                    // tools/android/boot/hw-test.sh reads the test app's `RBHW RESULT` lines this way)
+                    "logd" if !arg.is_empty() => {
+                        for e in env.logd.find(arg) {
+                            eprintln!("LOGD {}", e.format());
+                        }
+                        eprintln!("LOGD-END {arg}");
+                    }
                     "" => {}
                     _ => eprintln!("SHOW unknown command {l:?}"),
                 }
@@ -1044,4 +1539,173 @@ pub fn stage9(o: &Opts, env: &AndroidEnv, _reaper: &Reaper) -> i32 {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let tools = crate::ctl::Tools { test, inst, install_args: &o.install_args };
+            crate::ctl::serve(env, &tools, "/out/ctl.sock", &stop);
+        });
+        let rc = cmd_loop();
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        rc
+    })
+}
+
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// 8.7 picture-in-picture (docs/core/rbtask.md "Picture-in-picture"): enter / params / actions / stash / expand / close / auto-enter / request
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+/// One line for `rbserver --pip-ctl` (the shell's controls of the PiP window: expand, close, an action, stash, move, hide = the user went home).
+fn pipctl(env: &AndroidEnv, line: &str) {
+    use std::io::Write;
+    let f = env.host("/data/local/tmp/rbpip.ctl");
+    if let Some(d) = f.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    match std::fs::OpenOptions::new().create(true).append(true).open(&f).and_then(|mut h| writeln!(h, "{line}")) {
+        Ok(()) => eprintln!("  pipctl: {line}"),
+        Err(e) => eprintln!("  pipctl: cannot write {}: {e}", f.display()),
+    }
+}
+
+/// The `WxHdp` of the newest `PIP onConfigurationChanged` / `onPictureInPictureModeChanged` line after `from`.
+fn pip_dp(tape: &Tape, from: usize) -> Option<(i64, i64)> {
+    tape.after(from).iter().rev().find_map(|e| {
+        let m = e.msg.strip_prefix("PIP onConfigurationChanged ").or_else(|| e.msg.split("PIP onPictureInPictureModeChanged").nth(1).and_then(|r| r.split("multiWindow=").nth(1)))?;
+        let dims = m.split_whitespace().find(|t| t.ends_with("dp"))?.trim_end_matches("dp");
+        let (w, h) = dims.split_once('x')?;
+        Some((w.parse().ok()?, h.parse().ok()?))
+    })
+}
+
+fn drive_pip(env: &AndroidEnv, test: &str, tape: &Tape, c: &mut Checks) {
+    eprintln!("\n=== STAGE 8.7: picture-in-picture (enter, params, actions, stash, expand, close, auto-enter, request, an activity out of a bigger task)");
+    let comp = format!("{SUITE}/.PipActivity");
+    let start = |extra: &[&str]| -> (i32, String) {
+        let mut a = vec![test, "--device", "/dev/binder", "am", "start", comp.as_str()];
+        a.extend_from_slice(extra);
+        as_shell(env, &a)
+    };
+    let main_start = |extra: &[&str]| -> (i32, String) {
+        let mut a = vec![test, "--device", "/dev/binder", "am", "start", "com.rubisco.test.suite/.MainActivity"];
+        a.extend_from_slice(extra);
+        as_shell(env, &a)
+    };
+    // -------- A. a single activity task enters PiP from its own call
+    let (m, rb) = (tape.len(), svc::captured("rbserver").len());
+    let (rc, _) = start(&["--es", "pipstep", "enter"]);
+    c.check(rc == 0, "am start PipActivity (supportsPictureInPicture) --es pipstep enter");
+    let ent = tape.wait(m, "PIP enter returned", 90);
+    c.check(ent.as_ref().is_some_and(|e| e.msg.contains("returned true") && e.msg.contains("isInPip=true")), &format!("Activity.enterPictureInPictureMode -> true, isInPictureInPictureMode() true at once: {:?}", ent.map(|e| e.msg)));
+    let mc = tape.wait(m, "PIP onPictureInPictureModeChanged inPip=true", 20);
+    // the framework dispatches onPictureInPictureModeChanged first, onMultiWindowModeChanged(true) (the windowing mode is not fullscreen) right after
+    let mw = tape.wait(m, "PIP onMultiWindowModeChanged true", 20);
+    c.check(mc.as_ref().is_some_and(|e| e.msg.contains("isInPip=true")) && mw.is_some(), &format!("onPictureInPictureModeChanged(true) and onMultiWindowModeChanged(true) through the configuration's windowing mode: {:?} then {:?}", mc.as_ref().map(|e| e.msg.clone()), mw.map(|e| e.msg)));
+    let pause = tape.wait(m, "PIP onPause", 20);
+    c.check(pause.as_ref().is_some_and(|e| e.msg.contains("isInPip=true")), &format!("the PiP activity is PAUSED (not focusable), isInPictureInPictureMode() true inside onPause: {:?}", pause.map(|e| e.msg)));
+    std::thread::sleep(Duration::from_secs(2));
+    let stopped: Vec<String> = tape.after(m).iter().filter(|e| e.msg.starts_with("PIP onStop") || e.msg.starts_with("PIP onDestroy")).map(|e| e.msg.clone()).collect();
+    c.check(stopped.is_empty(), &format!("a PiP activity is paused, not stopped, while it is on screen: {stopped:?}"));
+    let dp = pip_dp(tape, m);
+    c.check(dp.is_some_and(|(w, h)| w > 100 && w < 400 && h < 400 && (w as f64 / h as f64 - 16.0 / 9.0).abs() < 0.1), &format!("the configuration the app got is the small 16:9 PiP window: {dp:?} dp (the display is 411x891 dp)"));
+    let pinned = wait_rbserver(rb, "pip_changed", 10);
+    c.check(pinned.as_ref().is_some_and(|l| l.contains("true")), &format!("the window manager and the shell were told: {:?}", pinned.map(|l| l.chars().take(120).collect::<String>())));
+    // frames keep coming: the picture animates (the PiP window is visible)
+    let r1 = svc::captured("rbserver").len();
+    std::thread::sleep(Duration::from_secs(3));
+    let frames = svc::captured("rbserver").iter().skip(r1).filter(|l| l.contains("sf: commit") && l.contains(SUITE)).count();
+    c.check(frames >= 3, &format!("the PiP window is visible and drawing ({frames} frames in 3 s)"));
+    shot(env, "pip-enter");
+
+    // -------- B. controls: an action reaches the app through its PendingIntent, stash, params
+    let m2 = tape.len();
+    pipctl(env, "pip action 0");
+    c.check(tape.wait(m2, "PIP action received index=0", 15).is_some(), "the PiP window's first RemoteAction fired its PendingIntent: the app's receiver ran (IIntentSender.send through rbpi)");
+    pipctl(env, "pip action 1");
+    c.check(tape.wait(m2, "PIP action received index=1", 15).is_some(), "the second RemoteAction too");
+    pipctl(env, "pip stash 1");
+    let st = tape.wait(m2, "PIP onPictureInPictureUiStateChanged stashed=true", 15);
+    c.check(st.is_some(), "the stash state reached the activity (PipStateTransactionItem -> onPictureInPictureUiStateChanged)");
+    pipctl(env, "pip stash 0");
+    let m3 = tape.len();
+    let _ = start(&["--es", "pipstep", "ratio"]);
+    let rr = tape.wait(m3, "PIP ratio ", 20);
+    c.check(rr.as_ref().is_some_and(|e| e.msg.contains("rejected") && e.msg.contains("Aspect ratio is too extreme")), &format!("setPictureInPictureParams with a 10:1 ratio throws IllegalArgumentException like Android: {:?}", rr.map(|e| e.msg)));
+    let m4 = tape.len();
+    let _ = start(&["--es", "pipstep", "params"]);
+    c.check(tape.wait(m4, "PIP params set", 20).is_some(), "setPictureInPictureParams(9:16, no actions) accepted while pinned");
+    std::thread::sleep(Duration::from_secs(2));
+    let dp2 = pip_dp(tape, m4);
+    c.check(dp2.is_some_and(|(w, h)| h > w && (w as f64 / h as f64 - 9.0 / 16.0).abs() < 0.1), &format!("the window followed the new aspect ratio: {dp2:?} dp"));
+    shot(env, "pip-9x16");
+    pipctl(env, "pip move 100 200");
+    pipctl(env, "pip status");
+
+    // -------- C. expand: back to the full window, resumed, the mode callback with false
+    let m5 = tape.len();
+    pipctl(env, "pip expand");
+    let back = tape.wait(m5, "PIP onPictureInPictureModeChanged inPip=false", 20);
+    c.check(back.as_ref().is_some_and(|e| e.msg.contains("isInPip=false")), &format!("expand: onPictureInPictureModeChanged(false): {:?}", back.map(|e| e.msg)));
+    let res = tape.wait(m5, "PIP onResume isInPip=false", 20);
+    c.check(res.is_some(), "expand: the activity is resumed again (focused, full window)");
+    let dp3 = pip_dp(tape, m5);
+    c.check(dp3.is_some_and(|(w, _)| w > 300), &format!("expand: the configuration is the full window again: {dp3:?} dp"));
+    shot(env, "pip-expanded");
+
+    // -------- D. close: the activity is finished (stopped and destroyed)
+    let m6 = tape.len();
+    let _ = start(&["--es", "pipstep", "enter"]);
+    let _ = tape.wait(m6, "PIP onPictureInPictureModeChanged inPip=true", 30);
+    std::thread::sleep(Duration::from_secs(1));
+    let m7 = tape.len();
+    pipctl(env, "pip close");
+    let d = tape.wait(m7, "PIP onDestroy finishing=true", 20);
+    c.check(d.is_some(), "close: the PiP activity was finished (onStop, onDestroy(finishing))");
+    let stop_before_destroy = tape.after(m7).iter().position(|e| e.msg.starts_with("PIP onStop")).zip(tape.after(m7).iter().position(|e| e.msg.starts_with("PIP onDestroy"))).is_some_and(|(s, d)| s < d);
+    c.check(stop_before_destroy, "close: onStop came before onDestroy");
+
+    // -------- E. auto-enter: armed with setPictureInPictureParams(autoEnter), entered when the shell hides the window (the user went home)
+    let m8 = tape.len();
+    let _ = start(&["--es", "pipstep", "auto"]);
+    c.check(tape.wait(m8, "PIP auto-enter armed", 60).is_some(), "setPictureInPictureParams(autoEnterEnabled) accepted");
+    std::thread::sleep(Duration::from_secs(1));
+    let m9 = tape.len();
+    pipctl(env, "pip hide");
+    let auto = tape.wait(m9, "PIP onPictureInPictureModeChanged inPip=true", 20);
+    c.check(auto.is_some(), "auto-enter: the activity entered picture-in-picture when it left the screen");
+    let ap = tape.wait(m9, "PIP onPause isInPip=true", 10);
+    c.check(ap.is_some(), "auto-enter: isInPictureInPictureMode() is already true in onPause (PauseActivityItem.autoEnteringPip)");
+    std::thread::sleep(Duration::from_secs(2));
+    let evs: Vec<String> = tape.after(m9).iter().filter(|e| e.msg.starts_with("PIP on")).map(|e| e.msg.clone()).collect();
+    c.check(!evs.iter().any(|e| e.starts_with("PIP onStop")), &format!("auto-enter: never stopped: {evs:?}"));
+    pipctl(env, "pip close");
+    let _ = tape.wait(m9, "PIP onDestroy finishing=true", 20);
+
+    // -------- F. request: the system asks the activity (onPictureInPictureRequested), the app enters
+    let m10 = tape.len();
+    let _ = start(&["--es", "pipstep", "request"]);
+    c.check(tape.wait(m10, "PIP request armed", 60).is_some(), "request armed");
+    std::thread::sleep(Duration::from_secs(1));
+    pipctl(env, "pip request");
+    let rq = tape.wait(m10, "PIP onPictureInPictureRequested", 15);
+    c.check(rq.is_some(), "requestPictureInPictureMode -> EnterPipRequestedItem -> Activity.onPictureInPictureRequested");
+    c.check(tape.wait(m10, "PIP enter from request returned true", 15).is_some(), "the app entered picture-in-picture from onPictureInPictureRequested");
+    pipctl(env, "pip close");
+    let _ = tape.wait(m10, "PIP onDestroy finishing=true", 20);
+
+    // -------- G. an activity of a task with company: the pinned task is a new one, the activity below is revealed, expand puts it back
+    let m11 = tape.len();
+    let (rc, _) = main_start(&["--es", "steps", "pipmulti"]);
+    c.check(rc == 0, "MainActivity step pipmulti (starts PipActivity in its own task and enters PiP)");
+    let en = tape.wait(m11, "PIP onPictureInPictureModeChanged inPip=true", 90);
+    c.check(en.is_some(), "the PiP activity entered from a task with another activity below it");
+    let below = tape.wait(m11, "MainActivity.onResume", 30);
+    c.check(below.is_some(), "the activity below was revealed and resumed in its own task (the PiP activity moved to a new pinned task)");
+    shot(env, "pip-multi");
+    let m12 = tape.len();
+    pipctl(env, "pip expand");
+    c.check(tape.wait(m12, "PIP onResume isInPip=false", 30).is_some(), "expand: the activity went back to its task and is resumed on top");
+    let _ = as_shell(env, &[test, "--device", "/dev/binder", "am", "force-stop", SUITE]);
+    eprintln!("=== STAGE 8.7 done");
 }

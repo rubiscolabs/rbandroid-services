@@ -57,7 +57,8 @@ impl Gfx {
                 kv("ro.hwui.use_vulkan", "false"),
             ],
             Gfx::Native => vec![kv("ro.rubisco.gfx", "native")],
-            Gfx::Vulkan => vec![
+            Gfx::Vulkan => {
+                let mut v = vec![
                 kv("ro.rubisco.gfx", "vulkan"),
                 // libvulkan.so (the image's loader) opens `vulkan.<ro.hardware.vulkan>.so` from the sphal namespace (/vendor/lib64/hw)
                 kv("ro.hardware.vulkan", hal),
@@ -68,7 +69,19 @@ impl Gfx {
                 // ro.hardware.egl=angle. 0x30002 = GLES 3.2 (what ANGLE-on-Vulkan reports on a driver with the full feature set).
                 kv("ro.hardware.egl", "angle"),
                 kv("ro.opengles.version", "196610"),
-            ],
+                ];
+                // PanVK (the Pixel 9a's Mali): WebView's in-process GPU thread (Chrome_InProcGp, ANGLE on Vulkan) died with SIGSEGV 0x48 in
+                // panvk_v11_cmd_init_render_state (panvk_vX_cmd_draw.c, render_state_set_color_attachment): get_ms2ss_image_view() returns
+                // iview->ms_views[idx] for VK_EXT_multisampled_render_to_single_sampled, which is NULL for a sample count PanVK made no ms image
+                // for (the assert is compiled out), and `iview->vk.image` dereferences it. ANGLE (Skia's MSAA through EXT_multisampled_render_to_texture)
+                // hit it when Google's sign-in page changed, killing com.google.android.gms:ui. ANGLE reads its feature overrides from
+                // debug.angle.feature_overrides_disabled (colon separated, value <= 91 bytes): without this feature ANGLE emulates the extension
+                // with an MSAA renderbuffer + resolve. See docs/SYSTEM.md F65b.
+                if hal == "panfrost" {
+                    v.push(kv("debug.angle.feature_overrides_disabled", "supportsMultisampledRenderToSingleSampled"));
+                }
+                v
+            }
         }
     }
 
@@ -124,6 +137,48 @@ pub fn mount_vendor_overlay(root: &std::path::Path, dirs: &[std::path::PathBuf])
     let flags = libc::MS_RDONLY as u64;
     crate::sys::mount("overlay", &target, Some("overlay"), flags, Some(&format!("lowerdir={lower}")))
         .or_else(|_| crate::sys::mount("overlay", &target, Some("overlay"), flags, Some(&format!("lowerdir={lower},userxattr"))))
+        // The kernel stacks overlayfs two deep: on the phone's image the Android tree is on composefs (an overlay) and the sandbox's own /vendor is an
+        // overlay of it, so a third one is refused ("maximum fs stacking depth exceeded"). /vendor is already a private writable layer there: copy the
+        // driver files into it (a few MB) instead of stacking.
+        .or_else(|e| {
+            eprintln!("rbinit: vendor overlay: {e}: copying the driver files into /vendor instead");
+            copy_into_vendor(&target, dirs)
+        })
+}
+
+/// The files of each directory of `dirs` (first wins) copied into `target` (`/vendor`, a private writable layer), which is remounted writable for it
+/// and read-only again.
+fn copy_into_vendor(target: &std::path::Path, dirs: &[std::path::PathBuf]) -> std::io::Result<()> {
+    fn copy_tree(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dst)?;
+        for e in std::fs::read_dir(src)? {
+            let e = e?;
+            let (from, to) = (e.path(), dst.join(e.file_name()));
+            let ft = e.file_type()?;
+            if ft.is_dir() {
+                copy_tree(&from, &to)?;
+            } else if ft.is_symlink() {
+                let _ = std::fs::remove_file(&to);
+                std::os::unix::fs::symlink(std::fs::read_link(&from)?, &to)?;
+            } else {
+                let _ = std::fs::remove_file(&to);
+                std::fs::copy(&from, &to)?;
+            }
+        }
+        Ok(())
+    }
+    let rw = libc::MS_REMOUNT | libc::MS_BIND;
+    crate::sys::mount("none", target, None, rw as u64, None).map_err(|e| std::io::Error::new(e.kind(), format!("remount {} writable: {e}", target.display())))?;
+    let mut r = Ok(());
+    // later directories first, so that the first directory's files win
+    for d in dirs.iter().rev() {
+        if let Err(e) = copy_tree(d, target) {
+            r = Err(std::io::Error::new(e.kind(), format!("copy {} into {}: {e}", d.display(), target.display())));
+            break;
+        }
+    }
+    let ro = crate::sys::mount("none", target, None, (rw | libc::MS_RDONLY) as u64, None);
+    r.and(ro)
 }
 
 #[cfg(test)]

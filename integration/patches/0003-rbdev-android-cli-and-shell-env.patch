@@ -1,0 +1,47 @@
+--- a/rbimage/oneplus6t/files/usr/bin/rbdev	2026-12-15 19:50:42.833048298 -0500
++++ b/rbimage/oneplus6t/files/usr/bin/rbdev	2026-12-15 19:50:42.844048379 -0500
+@@ -819,7 +819,7 @@
+     env[ENV_ID] = sid
+     out = open(log_path(sid), "wb", 0)
+     try:
+-        result = subprocess.run(["rbandroid", "launch", pkg], env=env, stdout=out, stderr=out, timeout=timeout)
++        result = subprocess.run([os.environ.get("RBDEV_ANDROID_CLI", "rbandroid"), "launch", pkg], env=env, stdout=out, stderr=out, timeout=timeout)
+     except (FileNotFoundError, subprocess.TimeoutExpired) as e:
+         ch.call("close", id=sid)
+         raise RbdevError("rbandroid launch %s failed: %s" % (pkg, e))
+@@ -922,10 +922,16 @@
+         )
+ 
+ 
++def android_shell():
++    """argv prefix that runs a command inside Android: Waydroid's by default; the rbandroid-ng stack (docs/INTEGRATION.md) sets
++    RBDEV_ANDROID_SHELL="rbandroid shell --" (the prefix is split on spaces)."""
++    return os.environ.get("RBDEV_ANDROID_SHELL", "sudo -n waydroid shell --").split()
++
++
+ def android_focus():
+     try:
+         out = subprocess.run(
+-            ["sudo", "-n", "waydroid", "shell", "--", "sh", "-c", "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp' | head -2"],
++            android_shell() + ["sh", "-c", "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp' | head -2"],
+             capture_output=True,
+             text=True,
+             timeout=30,
+@@ -1018,7 +1024,7 @@
+         android_guard(ch, sid, args)
+         if spec.lower() not in ANDROID_KEYS:
+             raise RbdevError("for Android windows `key` knows: %s (use `text` for typing)" % ", ".join(sorted(ANDROID_KEYS)))
+-        subprocess.run(["sudo", "-n", "waydroid", "shell", "--", "input", "keyevent", str(ANDROID_KEYS[spec.lower()])], check=False, timeout=30)
++        subprocess.run(android_shell() + ["input", "keyevent", str(ANDROID_KEYS[spec.lower()])], check=False, timeout=30)
+         return
+     ch.must("key", id=sid, view=view_of(args), code=code, mods=mods or None)
+ 
+@@ -1030,7 +1036,7 @@
+     session, _w = session_rows(ch, sid)
+     if session and session.get("kind") == "android":
+         android_guard(ch, sid, args)
+-        subprocess.run(["sudo", "-n", "waydroid", "shell", "--", "input", "text", text.replace(" ", "%s")], check=False, timeout=30)
++        subprocess.run(android_shell() + ["input", "text", text.replace(" ", "%s")], check=False, timeout=30)
+         return
+     ch.must("text", id=sid, view=view_of(args), text=text)
+ 

@@ -105,6 +105,27 @@ fn rejected_confirmation_aborts_the_session() {
 }
 
 #[test]
+fn a_stopped_installer_loses_its_sessions_and_so_its_confirmation_dialog() {
+    let (mut e, _, plain) = env();
+    e.host.clear();
+    let (id, _) = e.session_install(plain.uid, "com.plain", &p("com.example.app").build(), &[], SessionParams::full()).unwrap();
+    let req = e.host.effects().into_iter().find_map(|f| if let Effect::RequestUserConfirmation(r) = f { Some(r) } else { None }).unwrap();
+    // the dialog is told which APK it is about (the shell reads the label and icon from it)
+    assert!(matches!(&req.kind, ConfirmationKind::Install { apk_path: Some(a), .. } if a.ends_with("base.apk")), "{req:?}");
+    // another installer's sessions are not touched
+    assert_eq!(e.pm.abandon_sessions_of_installer("com.store", false), 0);
+    e.host.clear();
+    // an open session being written survives the installer's death (only_awaiting_user), a force-stop abandons it too
+    let open = e.pm.create_session(plain, SessionParams::full(), Some("com.plain"), 0).unwrap();
+    assert_eq!(e.pm.abandon_sessions_of_installer("com.plain", true), 1);
+    assert!(e.host.effects().contains(&Effect::Session(SessionEvent::Finished(id, false))));
+    assert!(e.pm.get_session_info(plain, id).is_none());
+    assert!(e.pm.get_session_info(plain, open).is_some());
+    assert_eq!(e.pm.abandon_sessions_of_installer("com.plain", false), 1);
+    assert!(e.pm.get_session_info(plain, open).is_none());
+}
+
+#[test]
 fn require_user_action_forces_the_prompt_even_for_installers_with_permission() {
     let (mut e, store, _) = env();
     let mut params = SessionParams::full();

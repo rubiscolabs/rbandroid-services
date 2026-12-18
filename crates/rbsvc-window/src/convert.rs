@@ -209,6 +209,20 @@ pub fn cutout(c: &DisplayCutout, w: i32, h: i32) -> wi::CutoutParcel {
     })
 }
 
+/// `DisplayShape` of a display: the natural-orientation outline at the display's rotation.
+pub fn display_shape(s: &rbwm::insets::ShapeInfo) -> wi::DisplayShape {
+    wi::DisplayShape {
+        spec: s.spec.clone(),
+        display_width: s.width,
+        display_height: s.height,
+        physical_pixel_display_size_ratio: 1.0,
+        rotation: s.rotation,
+        offset_x: 0,
+        offset_y: 0,
+        scale: 1.0,
+    }
+}
+
 pub fn rounded_corners(r: &RoundedCorners) -> wi::RoundedCorners {
     let mut out = wi::RoundedCorners::NONE;
     for (i, c) in r.corners.iter().enumerate() {
@@ -228,6 +242,9 @@ pub fn insets_state(s: &InsetsState) -> wi::InsetsState {
     out.display_cutout = cutout(&s.display_cutout, s.display_frame.width(), s.display_frame.height());
     out.rounded_corners = Some(rounded_corners(&s.rounded_corners));
     out.rounded_corner_frame = rect(&s.rounded_corner_frame);
+    if let Some(shape) = &s.display_shape {
+        out.display_shape = Some(display_shape(shape));
+    }
     out.seq = s.seq;
     out.sources = s.sources.values().map(source).collect();
     out
@@ -365,8 +382,8 @@ fn mode(m: &rbwm::display::DisplayMode) -> wd::DisplayMode {
 }
 
 /// `android.view.DisplayInfo` of a logical display. Fields rbwm does not model
-/// (`frameRateCategoryRate`, `layoutLimitedRefreshRate`, `thermalRefreshRateThrottling`,
-/// `displayShape`) are written in their absent form.
+/// (`frameRateCategoryRate`, `layoutLimitedRefreshRate`, `thermalRefreshRateThrottling`)
+/// are written in their absent form.
 pub fn display_info(i: &DisplayInfo) -> wd::DisplayInfo {
     let mut o = wd::DisplayInfo::simple(i.display_id, i.logical_width, i.logical_height, i.logical_density_dpi, i.render_frame_rate);
     o.layer_stack = i.layer_stack;
@@ -423,6 +440,7 @@ pub fn display_info(i: &DisplayInfo) -> wd::DisplayInfo {
     o.brightness_default = i.brightness_default;
     o.brightness_dim = i.brightness_dim;
     o.rounded_corners = Some(rounded_corners(&i.rounded_corners));
+    o.display_shape = Some(display_shape(&i.display_shape));
     o.user_disabled_hdr_types = i.user_disabled_hdr_types.clone();
     o.install_orientation = i.install_orientation;
     o.hdr_sdr_ratio = i.hdr_sdr_ratio;

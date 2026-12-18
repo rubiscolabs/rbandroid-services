@@ -14,7 +14,8 @@ IMAGE=${ORACLE_IMAGE:-google_apis_playstore}          # google_apis = userdebug 
 EMU_SDK=${ORACLE_EMU_SDK:-$SDK}                          # the SDK root whose emulator + system-images are used (ref-root.sh: android/work/oracle/sdk)
 avd=$ANDROID_AVD_HOME/$ORACLE_AVD.avd
 if [ ! -d "$avd" ]; then
-	echo no | ANDROID_SDK_ROOT=$EMU_SDK "$SDK/cmdline-tools/latest/bin/avdmanager" create avd -n "$ORACLE_AVD" -k "system-images;android-36.1;$IMAGE;x86_64" -d medium_phone >/dev/null 2>&1
+	echo no | ANDROID_SDK_ROOT=$EMU_SDK "$SDK/cmdline-tools/latest/bin/avdmanager" create avd -n "$ORACLE_AVD" -k "system-images;android-36.1;$IMAGE;x86_64" -d medium_phone >/dev/null 2>&1 || true
+	mkdir -p "$avd"    # avdmanager only knows the default SDK; everything it would write is (re)written below
 fi
 # a clean, explicit config (derived from the stock Medium Phone profile, but ours): small RAM, no sdcard image, no camera
 cat > "$avd/config.ini" <<CFG

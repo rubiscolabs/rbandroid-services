@@ -5,7 +5,7 @@ Hand written, bit-exact wire types of the package manager parcelables of Android
 `KeySet`, `PackageStats`, `StorageStats`, `LauncherActivityInfoInternal`, `IncrementalStatesInfo`, `SuspendDialogInfo`, `VerifierDeviceIdentity`, `Attribution`, `FeatureGroupInfo`, plus the typed-object
 `ParceledListSlice` helpers. The component infos, `FeatureInfo`, `VersionedPackage` and `IntentFilter` come from `rbabi-app` / `rbabi-intent`.
 
-Spec, with the Java file and line of every layout: `docs/abi/android16/pm.md`. Service using it: `crates/rbsvc-pm` (`docs/svc/pm.md`).
+Spec, with the Java file and line of every layout: the old `docs/abi/android16/pm.md` (removed from the tree, in git history). Service using it: `crates/rbsvc-pm`.
 
 ## Tests (27, `cargo test -p rbabi-pm`)
 
@@ -21,4 +21,4 @@ a 200-package slice crossing 64 KiB, the permission map in `ArrayMap` order, ref
 
 ## UNVERIFIED
 
-See section 8 of `docs/abi/android16/pm.md` (no capture of a real Java peer; `PermissionInfo.validPurposes`; `ArrayMap` order of the permission map).
+See section 8 of the old `docs/abi/android16/pm.md` in git history (no capture of a real Java peer; `PermissionInfo.validPurposes`; `ArrayMap` order of the permission map).

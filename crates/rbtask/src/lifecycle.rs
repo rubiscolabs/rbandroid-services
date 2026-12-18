@@ -129,6 +129,9 @@ impl TaskManager {
     fn update_task(&mut self, tid: TaskId) {
         let top = self.top_running(tid);
         let vis = self.visible_set(tid);
+        // `ActivityRecord.isFocusable`: the activities of the pinned task cannot take focus (`WindowConfiguration.canReceiveKeys`),
+        // so they stay visible but PAUSED (`shouldPauseActivity`) unless the manifest says `alwaysFocusable`.
+        let pinned = self.task(tid).pip.is_some();
         let acts: Vec<ActivityToken> = self
             .task(tid)
             .activities
@@ -177,6 +180,9 @@ impl TaskManager {
             } else if Some(a) != top && st == ActivityState::Resumed {
                 let ul = self.user_leaving;
                 self.start_pausing(a, top, ul);
+            } else if pinned && st == ActivityState::Resumed && !self.rec(a).info.has_flag(info_flags::ALWAYS_FOCUSABLE) {
+                // entered picture-in-picture: no longer resumed, never stopped
+                self.start_pausing(a, None, false);
             }
         }
         // Pass 3: bring up what must be visible.
@@ -187,7 +193,7 @@ impl TaskManager {
             if !self.rec(a).visible_requested {
                 self.set_visibility(a, true);
             }
-            if Some(a) == top {
+            if Some(a) == top && !(pinned && !self.rec(a).info.has_flag(info_flags::ALWAYS_FOCUSABLE)) {
                 self.try_resume(a);
             } else {
                 self.ensure_active(a);
@@ -489,12 +495,24 @@ impl TaskManager {
         }
         // The previous top resumed activity loses the top state before it is paused.
         self.update_top_resumed();
-        let pause_immediately = resuming
-            .map(|r| self.rec(r).info.has_flag(info_flags::RESUME_WHILE_PAUSING))
-            .unwrap_or(false);
+        // `TaskFragment.startPausing`: the previous activity may enter picture-in-picture instead of just pausing
+        // (auto-enter, `PauseActivityItem.autoEnteringPip`); then the pause is sent by the entry itself.
+        let auto_pip = !self.rec(prev).finishing && self.rec(prev).enter_pip_on_task_switch && self.maybe_auto_pip(prev, resuming, user_leaving);
+        let can_pip = self.check_enter_pip_state(prev, user_leaving);
+        let pause_immediately = !auto_pip
+            && !can_pip
+            && resuming.map(|r| self.rec(r).info.has_flag(info_flags::RESUME_WHILE_PAUSING)).unwrap_or(false);
         let finishing = self.rec(prev).finishing;
-        if let Some(app) = self.app_of(prev) {
-            self.push(Effect::Pause { app, token: prev, finishing, user_leaving, pause_immediately });
+        if auto_pip {
+            // the activity was moved to the pinned task and the Pause item (autoEnteringPip) was sent by `enter_pip`
+            if self.app_of(prev).is_some() {
+                let now = self.now;
+                self.rec_mut(prev).pause_deadline = Some(now + timeouts::PAUSE_TIMEOUT);
+            } else {
+                self.set_state(prev, ActivityState::Paused);
+            }
+        } else if let Some(app) = self.app_of(prev) {
+            self.push(Effect::Pause { app, token: prev, finishing, user_leaving, pause_immediately, auto_entering_pip: false });
             let now = self.now;
             self.rec_mut(prev).pause_deadline = Some(now + timeouts::PAUSE_TIMEOUT);
             if pause_immediately {
@@ -511,6 +529,8 @@ impl TaskManager {
     fn complete_pause(&mut self, prev: ActivityToken) {
         let was_stopping = self.rec(prev).state == ActivityState::Stopping;
         self.rec_mut(prev).pause_deadline = None;
+        // `completePause`: `prev.supportsEnterPipOnTaskSwitch = false`
+        self.rec_mut(prev).enter_pip_on_task_switch = false;
         self.set_state(prev, ActivityState::Paused);
         if self.rec(prev).finishing {
             self.complete_finishing(prev, false);
@@ -791,7 +811,7 @@ impl TaskManager {
         if self.rec(a).state == ActivityState::Resumed {
             if let Some(app) = self.app_of(a) {
                 let finishing = self.rec(a).finishing;
-                self.push(Effect::Pause { app, token: a, finishing, user_leaving: false, pause_immediately: true });
+                self.push(Effect::Pause { app, token: a, finishing, user_leaving: false, pause_immediately: true, auto_entering_pip: false });
             }
             self.set_state(a, ActivityState::Paused);
         }
@@ -905,8 +925,20 @@ impl TaskManager {
     // results and new intents
     // =====================================================================================
 
+    /// Who gets the result of `a` when it finishes: the package of the activity that started it for a result, and the uid of `a` (the one whose
+    /// result intent may carry `FLAG_GRANT_*_URI_PERMISSION`). `None` when nobody waits for a result.
+    pub fn result_target(&self, a: ActivityToken) -> Option<(String, Uid)> {
+        let r = self.records.get(&a)?;
+        let to = self.records.get(&r.result_to?)?;
+        Some((to.component.package.clone(), r.info.uid))
+    }
+
     /// `ActivityRecord.finishActivityResults`.
     pub(crate) fn finish_activity_results(&mut self, a: ActivityToken, result_code: i32, data: Option<Intent>) {
+        if let Some(obs) = self.result_observer.clone() {
+            let r = self.rec(a);
+            obs(&crate::manager::ActivityResultEvent { component: r.component.clone(), intent: r.intent.clone(), result_code, data: data.clone() });
+        }
         let (to, who, code, uid) = {
             let r = self.rec(a);
             (r.result_to, r.result_who.clone(), r.request_code, r.info.uid)

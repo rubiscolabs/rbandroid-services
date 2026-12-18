@@ -212,6 +212,8 @@ pub enum ShellEvent {
     ToBack(TaskId),
     Changed(TaskId),
     RecentsChanged,
+    /// `ShellTasks::pip_changed`: the window the shell draws for the task, `None` = no longer the PiP window.
+    Pip { task: TaskId, window: Option<PipWindow> },
 }
 
 #[derive(Default, Clone)]
@@ -251,5 +253,8 @@ impl ShellTasks for RecordingShell {
     }
     fn recents_changed(&self) {
         self.0.lock().unwrap().push(ShellEvent::RecentsChanged);
+    }
+    fn pip_changed(&self, task: TaskId, pip: Option<&PipWindow>) {
+        self.0.lock().unwrap().push(ShellEvent::Pip { task, window: pip.cloned() });
     }
 }

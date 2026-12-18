@@ -2,7 +2,7 @@
 
 The binder face of `crates/rbpm`: service `package` (`android.content.pm.IPackageManager`), `IPackageInstaller`, per-session `IPackageInstallerSession` binders,
 `IPackageInstallerCallback` registration, observers and status receivers (`IntentSender` -> `IIntentSender.send`), a `rbpm::Host` over small traits (installd client, permission manager, broadcasts, shell prompt),
-the boot helpers and the `rbpm-install` CLI. Full description, method table (222 + 34 + 34 methods), threading and deviations: **`docs/svc/pm.md`**; wire types: `crates/rbabi-pm`.
+the boot helpers and the `rbpm-install` CLI. Method tables, threading and deviations: the old `docs/svc/pm.md` (removed from the tree, in git history); wire types: `crates/rbabi-pm`.
 
 ```rust
 let deps = rbsvc_pm::Deps::new(rbsvc_pm::install::default_config("/data"), "/data/system/rbpm", installd, perms, broadcasts, prompt);
@@ -19,8 +19,8 @@ handles.service.boot(&rbsvc_pm::install::boot_partitions("/", "/data"));
 ## Deliberately different
 
 `commit`/`uninstall` are synchronous; the package manager lock is held for a whole install (effects to other services are queued and delivered after it); no verifiers/staged/multi-package/incremental/archiving/key sets/instant apps/moves;
-`SessionParams` with a bitmap icon is refused; `package_native` and `launcherapps` are not served. See `docs/svc/pm.md` sections 4 and 10.
+`SessionParams` with a bitmap icon is refused; `package_native` and `launcherapps` are not served. See the old `docs/svc/pm.md` (git history), sections 4 and 10.
 
 ## UNVERIFIED
 
-See `docs/svc/pm.md` section 11 (no real framework client has run against it yet).
+See the old `docs/svc/pm.md` (git history), section 11 (no real framework client has run against it yet).

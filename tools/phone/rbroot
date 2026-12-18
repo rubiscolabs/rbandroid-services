@@ -1,0 +1,8 @@
+#!/bin/bash
+# Dev helper, runs ON THE PHONE (deploy.sh installs it as ~/rbandroid-ng/bin/rbroot): runs a command as ROOT INSIDE our running Android sandbox (the
+# user namespace's root, in zygote's mount/pid namespaces, with zygote's environment): for things the stage-9 command channel (shell uid) cannot do, such
+# as ART's odrefresh. The user owns the user namespace, so nsenter needs no privilege.   rbroot CMD ARGS...   e.g. rbroot odrefresh --check
+set -eu
+Z=$(pgrep -f '^zygote64' | head -1); [ -n "$Z" ] || { echo "rbroot: no sandbox running" >&2; exit 3; }
+mapfile -t E < <(tr '\0' '\n' </proc/$Z/environ)
+exec nsenter -t "$Z" -U -m -p -r -w /system/bin/env -i "${E[@]}" "$@"

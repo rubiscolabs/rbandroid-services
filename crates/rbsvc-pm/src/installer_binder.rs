@@ -230,8 +230,10 @@ fn read_preapproval_details(d: &mut Parcel) -> std::result::Result<(Option<Strin
     if flags & 1 != 0 {
         let off = d.last_object_offset().ok_or_else(|| Status::illegal_argument("PreapprovalDetails: icon without a status receiver".to_string()))?;
         // the IntentSender is a typed object: `int 1` + the binder
-        d.set_data_position(off.saturating_sub(4)).map_err(|e| Status::Transport(e))?;
-        return Ok((None, None));
+        let end = off.saturating_sub(4);
+        let (package, label) = tail_package_and_label(d.data(), end);
+        d.set_data_position(end).map_err(|e| Status::Transport(e))?;
+        return Ok((package, label));
     }
     let kind = d.a_i32()?;
     let label = d.read_string8().map_err(|e| Status::Transport(e))?;
@@ -244,6 +246,57 @@ fn read_preapproval_details(d: &mut Parcel) -> std::result::Result<(Option<Strin
     let _locale = d.read_string8().map_err(|e| Status::Transport(e))?;
     let package = d.read_string8().map_err(|e| Status::Transport(e))?;
     Ok((package, label))
+}
+
+/// The `String8` that ends exactly at `end` (`int len`, bytes, NUL, padding to 4; a null one is `int -1`): `(start, value)`. Searches backwards, since
+/// the layout in front of it (a `Bitmap`) is not parsed. `ok` accepts the candidate text.
+fn string8_ending_at(data: &[u8], end: usize, floor: usize, ok: impl Fn(&str) -> bool) -> Option<(usize, Option<String>)> {
+    let i32_at = |p: usize| data.get(p..p + 4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    if end >= 4 && i32_at(end - 4) == Some(-1) {
+        return Some((end - 4, None));
+    }
+    let mut start = end.checked_sub(8)?;
+    loop {
+        if let Some(len) = i32_at(start).filter(|l| *l >= 0) {
+            let len = len as usize;
+            if start + 4 + (len + 1).div_ceil(4) * 4 == end && data.get(start + 4 + len) == Some(&0) {
+                if let Ok(t) = std::str::from_utf8(&data[start + 4..start + 4 + len]) {
+                    if ok(t) {
+                        return Some((start, Some(t.to_string())));
+                    }
+                }
+            }
+        }
+        if start < floor + 4 {
+            return None;
+        }
+        start -= 4;
+    }
+}
+
+/// `PreapprovalDetails` with an icon: the `Bitmap` in front is skipped, and `label`, `locale`, `packageName` are read backwards from the `IntentSender`
+/// (`end` = where its `int 1` starts). `(package, label)`; `None` where the layout is not recognised.
+fn tail_package_and_label(data: &[u8], end: usize) -> (Option<String>, Option<String>) {
+    let floor = end.saturating_sub(4096);
+    let ident = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_');
+    let Some((pstart, package)) = string8_ending_at(data, end, floor, ident) else { return (None, None) };
+    let Some((lstart, _locale)) = string8_ending_at(data, pstart, floor, |t| t.len() <= 16 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')) else { return (package, None) };
+    // the label is a `CharSequence`: `int kind (1 = String)` in front of its text
+    let i32_at = |p: usize| data.get(p..p + 4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let mut c = lstart.saturating_sub(8);
+    while c > floor + 4 {
+        if i32_at(c - 4) == Some(1) {
+            if let Some(len) = i32_at(c).filter(|l| *l > 0).map(|l| l as usize) {
+                if c + 4 + (len + 1).div_ceil(4) * 4 == lstart && data.get(c + 4 + len) == Some(&0) {
+                    if let Ok(t) = std::str::from_utf8(&data[c + 4..c + 4 + len]) {
+                        return (package, Some(t.to_string()));
+                    }
+                }
+            }
+        }
+        c -= 4;
+    }
+    (package, None)
 }
 
 pub struct SessionBinder {
@@ -376,5 +429,43 @@ impl IPackageInstallerSession for SessionBinder {
         let c = self.c();
         let flags = self.sh.with_pm(|pm| pm.get_session_info(c, self.id)).map(|i| i.install_flags).unwrap_or(0);
         Ok(flags & rbpm::consts::INSTALL_REQUEST_UPDATE_OWNERSHIP != 0)
+    }
+}
+
+#[cfg(test)]
+mod preapproval_tests {
+    use super::tail_package_and_label;
+
+    fn s8(t: &str) -> Vec<u8> {
+        let mut v = (t.len() as i32).to_le_bytes().to_vec();
+        v.extend(t.as_bytes());
+        v.push(0);
+        while v.len() % 4 != 0 {
+            v.push(0);
+        }
+        v
+    }
+
+    #[test]
+    fn label_and_package_are_found_behind_an_unparsed_bitmap() {
+        for label in ["Nightjar", "Bag: Bitcoin Portfolio", "A", "Ünïcode app"] {
+            let mut d = vec![0xAB; 1000 + 4]; // the Bitmap: noise, 4-aligned
+            d.extend(1i32.to_le_bytes());
+            d.extend(s8(label));
+            d.extend(s8("en_US"));
+            d.extend(s8("com.example.nightjar"));
+            let end = d.len();
+            d.extend(1i32.to_le_bytes()); // the IntentSender follows
+            d.extend([0u8; 24]);
+            assert_eq!(tail_package_and_label(&d, end), (Some("com.example.nightjar".to_string()), Some(label.to_string())), "{label}");
+        }
+        // a null locale
+        let mut d = vec![0x11; 400];
+        d.extend(1i32.to_le_bytes());
+        d.extend(s8("Nightjar"));
+        d.extend((-1i32).to_le_bytes());
+        d.extend(s8("com.a.b"));
+        let end = d.len();
+        assert_eq!(tail_package_and_label(&d, end), (Some("com.a.b".to_string()), Some("Nightjar".to_string())));
     }
 }

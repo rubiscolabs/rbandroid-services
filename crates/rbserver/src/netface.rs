@@ -17,6 +17,7 @@
 //!   `NetworkMonitor` HTTP probe (`rbnet::probe`: 204 = validated, 200..399 = captive portal, else failed + retry);
 //!   `RB_NET_CAPTIVE_PORTAL_MODE=0|1|2` (`Settings.Global.captive_portal_mode`, 0 = no probe, validated).
 //! * `RB_NET_VPN_STATUS=FILE`: JSON written whenever the VPN changes (for `rbandroid-vpnd`).
+//! * `RB_NET_STATE=DIR`: where the VPN settings persist (consent, always-on, system-scope consent, app exclusions); in memory without it.
 
 use std::sync::{Arc, OnceLock};
 
@@ -98,6 +99,7 @@ pub fn options_from_env() -> NetOptions {
         apply_netd: kernel,
         kernel_tun: kernel,
         vpn_status_file: std::env::var("RB_NET_VPN_STATUS").ok().filter(|s| !s.is_empty()).map(Into::into),
+        state_dir: std::env::var("RB_NET_STATE").ok().filter(|s| !s.is_empty()).map(Into::into),
     }
 }
 

@@ -72,6 +72,10 @@ pub trait SurfaceProvider: Send + Sync {
     fn set_layer_alpha(&self, layer: LayerId, alpha: f32) {
         let _ = (layer, alpha);
     }
+    /// The window's layer moves under another parent (its activity was reparented to another task: picture-in-picture).
+    fn reparent_layer(&self, layer: LayerId, parent: LayerParent) {
+        let _ = (layer, parent);
+    }
     /// Stacking order under one parent, bottom to top.
     fn set_layer_order(&self, parent: LayerParent, order: &[(WindowId, LayerId)]) {
         let _ = (parent, order);

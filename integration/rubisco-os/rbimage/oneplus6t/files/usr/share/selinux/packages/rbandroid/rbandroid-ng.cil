@@ -1,0 +1,11 @@
+; rbandroid-ng (our Android stack, replaces Waydroid): the sandbox runs as the desktop user's own processes. What SELinux (enforcing on the phone)
+; denies them, found on the laptop (tools/host/selinux-binder.sh) and expected on the phone, to be CHECKED with tools/phone/logs.sh (avc lines):
+;
+;  1. a binder context manager: `binder set_context_mgr` is denied to unconfined_t (a login shell) and to unconfined_service_t (a systemd user unit
+;     started from the desktop). rbsm / rbservicemanager is the context manager of the sandbox's PRIVATE binderfs.
+;  2. only that: the rest (user/mount/pid namespaces, overlayfs, binderfs, dma-heap, render node) is allowed to those domains.
+; Both domains get exactly the rule of tools/host/selinux-binder.sh; nothing is allowed on Waydroid's /dev/binderfs (that is container_t's).
+(allow unconfined_t self (binder (set_context_mgr call transfer impersonate)))
+(allow unconfined_service_t self (binder (set_context_mgr call transfer impersonate)))
+; Not here, to be added only if tools/phone/logs.sh shows the denials: a domain of its own (rbandroid_t) with a transition from the unit, which is
+; the clean fix and costs a proper policy module (docs/INTEGRATION.md 5.2).

@@ -1,0 +1,21 @@
+[package]
+name = "rbsvc-autofill"
+description = "Binder face of the autofill and credential services (`autofill`, `credential`) on top of the rbautofill core."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rbautofill = { path = "../rbautofill" }
+rbbinder = { path = "../rbbinder" }
+rbaidl = { path = "../rbaidl" }
+rbabi-base = { path = "../rbabi-base" }
+rbabi-intent = { path = "../rbabi-intent" }
+rbabi-app = { path = "../rbabi-app" }
+rbabi-pm = { path = "../rbabi-pm" }
+rbsvc-ime = { path = "../rbsvc-ime" }
+libc.workspace = true
+
+[dev-dependencies]
+rbsm = { path = "../rbsm" }

@@ -104,6 +104,9 @@ pub struct ProcessStartRequest {
     /// `--invoke-with` wrapper (debuggable apps with `wrap.sh`); never set by the core (needs the filesystem), left for the adapter.
     pub invoke_with: Option<String>,
     pub package_name: String,
+    /// `ProcessRecord.info.uid`: the app the process belongs to. For an isolated process (`uid` is the allocated
+    /// 99000.. one) this is the owner `PackageManagerInternal.addIsolatedUid(uid, ownerUid)` is told about.
+    pub owner_uid: Uid,
     /// `zygotePolicyFlags` (`Process.ZYGOTE_POLICY_FLAG_*`).
     pub zygote_policy_flags: i32,
     /// `--is-top-app`.

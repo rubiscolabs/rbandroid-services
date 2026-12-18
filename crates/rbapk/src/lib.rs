@@ -14,6 +14,7 @@ pub mod manifest;
 pub mod native;
 pub mod pool;
 pub mod sign;
+pub mod theme;
 pub mod value;
 pub mod zip;
 

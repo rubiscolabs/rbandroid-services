@@ -11,6 +11,14 @@
 // source extra/wlr-virtual-pointer-unstable-v1.xml sha256 b4d37ea872411c59d6f84b5b0b6b7bede6891710956370b7082288496e8af2ef
 // source extra/virtual-keyboard-unstable-v1.xml sha256 215761fd27fd8919dd0f5e5042a9ff0dc2dc79724e9b23d43181af0132bd9d11
 // source wayland-protocols/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml sha256 68753c4a85a28659e3aa1fe0f138329a8bf3dff0b4789f4663a2c7fedbfecf2f
+// source wayland-protocols/staging/cursor-shape/cursor-shape-v1.xml sha256 bb57d91e53a79dadab7c612dab87c233393cee73673feefa7442cfbfdd9aed2f
+// source wayland-protocols/staging/xdg-toplevel-icon/xdg-toplevel-icon-v1.xml sha256 5e57a72fa9ccf1666c56d49cc86408f068c21e5e6a09ddd468ee65d08478f882
+// source wayland-protocols/staging/ext-data-control/ext-data-control-v1.xml sha256 293deba5dfdb974fbcf8dcf891a30a51a36a8bba0047dc6bdf6a03194089b7fb
+// source extra/wlr-data-control-unstable-v1.xml sha256 5f10d6bf9bfa9d12266a6f423fb77bbb98e415f6d64fe24680710ffb362a7082
+// source wayland-protocols/unstable/primary-selection/primary-selection-unstable-v1.xml sha256 d568482ba84df6e531698b1f531810860995ca24d69495427fe43aee6017f52c
+// source extra/wlr-layer-shell-unstable-v1.xml sha256 87e0b9c837aecd6977f76f3c47d73088b7159871f5d979dc1840f6cadb5e2ed8
+// source wayland-protocols/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml sha256 5c536b05d8d8ac6c57ce04593c2308364d33620de5db917f9dc5bf55bb1245f7
+// source wayland-protocols/unstable/relative-pointer/relative-pointer-unstable-v1.xml sha256 ab4930dd3084f732b6fdd12ee6dbd0a112a758ed8a57b170366391dbeb1a22ff
 //! Wayland interface tables: opcodes, argument signatures and enum values of every interface rbwayland speaks.
 //!
 //! Generated from the protocol XMLs (see the header). `req::*` are request opcodes, `ev::*` event opcodes,
@@ -703,6 +711,144 @@ pub mod wl_touch {
         MsgDesc { name: "cancel", args: &[], destructor: false, since: 1 },
         MsgDesc { name: "shape", args: &[Arg::Int, Arg::Fixed, Arg::Fixed], destructor: false, since: 6 },
         MsgDesc { name: "orientation", args: &[Arg::Int, Arg::Fixed], destructor: false, since: 6 },
+    ];
+    pub static INTERFACE: Interface = Interface { name: NAME, version: VERSION, requests: REQUESTS, events: EVENTS };
+}
+
+pub mod wl_data_offer {
+    use super::*;
+    pub const NAME: &str = "wl_data_offer";
+    pub const VERSION: u32 = 4;
+    pub mod req {
+        pub const ACCEPT: u16 = 0;
+        pub const RECEIVE: u16 = 1;
+        pub const DESTROY: u16 = 2;
+        pub const FINISH: u16 = 3;
+        pub const SET_ACTIONS: u16 = 4;
+    }
+    pub mod ev {
+        pub const OFFER: u16 = 0;
+        pub const SOURCE_ACTIONS: u16 = 1;
+        pub const ACTION: u16 = 2;
+    }
+    pub mod error {
+        pub const INVALID_FINISH: u32 = 0;
+        pub const INVALID_ACTION_MASK: u32 = 1;
+        pub const INVALID_ACTION: u32 = 2;
+        pub const INVALID_OFFER: u32 = 3;
+    }
+    pub static REQUESTS: &[MsgDesc] = &[
+        MsgDesc { name: "accept", args: &[Arg::Uint, Arg::StrNull], destructor: false, since: 1 },
+        MsgDesc { name: "receive", args: &[Arg::Str, Arg::Fd], destructor: false, since: 1 },
+        MsgDesc { name: "destroy", args: &[], destructor: true, since: 1 },
+        MsgDesc { name: "finish", args: &[], destructor: false, since: 3 },
+        MsgDesc { name: "set_actions", args: &[Arg::Uint, Arg::Uint], destructor: false, since: 3 },
+    ];
+    pub static EVENTS: &[MsgDesc] = &[
+        MsgDesc { name: "offer", args: &[Arg::Str], destructor: false, since: 1 },
+        MsgDesc { name: "source_actions", args: &[Arg::Uint], destructor: false, since: 3 },
+        MsgDesc { name: "action", args: &[Arg::Uint], destructor: false, since: 3 },
+    ];
+    pub static INTERFACE: Interface = Interface { name: NAME, version: VERSION, requests: REQUESTS, events: EVENTS };
+}
+
+pub mod wl_data_source {
+    use super::*;
+    pub const NAME: &str = "wl_data_source";
+    pub const VERSION: u32 = 4;
+    pub mod req {
+        pub const OFFER: u16 = 0;
+        pub const DESTROY: u16 = 1;
+        pub const SET_ACTIONS: u16 = 2;
+    }
+    pub mod ev {
+        pub const TARGET: u16 = 0;
+        pub const SEND: u16 = 1;
+        pub const CANCELLED: u16 = 2;
+        pub const DND_DROP_PERFORMED: u16 = 3;
+        pub const DND_FINISHED: u16 = 4;
+        pub const ACTION: u16 = 5;
+    }
+    pub mod error {
+        pub const INVALID_ACTION_MASK: u32 = 0;
+        pub const INVALID_SOURCE: u32 = 1;
+    }
+    pub static REQUESTS: &[MsgDesc] = &[
+        MsgDesc { name: "offer", args: &[Arg::Str], destructor: false, since: 1 },
+        MsgDesc { name: "destroy", args: &[], destructor: true, since: 1 },
+        MsgDesc { name: "set_actions", args: &[Arg::Uint], destructor: false, since: 3 },
+    ];
+    pub static EVENTS: &[MsgDesc] = &[
+        MsgDesc { name: "target", args: &[Arg::StrNull], destructor: false, since: 1 },
+        MsgDesc { name: "send", args: &[Arg::Str, Arg::Fd], destructor: false, since: 1 },
+        MsgDesc { name: "cancelled", args: &[], destructor: false, since: 1 },
+        MsgDesc { name: "dnd_drop_performed", args: &[], destructor: false, since: 3 },
+        MsgDesc { name: "dnd_finished", args: &[], destructor: false, since: 3 },
+        MsgDesc { name: "action", args: &[Arg::Uint], destructor: false, since: 3 },
+    ];
+    pub static INTERFACE: Interface = Interface { name: NAME, version: VERSION, requests: REQUESTS, events: EVENTS };
+}
+
+pub mod wl_data_device {
+    use super::*;
+    pub const NAME: &str = "wl_data_device";
+    pub const VERSION: u32 = 4;
+    pub mod req {
+        pub const START_DRAG: u16 = 0;
+        pub const SET_SELECTION: u16 = 1;
+        pub const RELEASE: u16 = 2;
+    }
+    pub mod ev {
+        pub const DATA_OFFER: u16 = 0;
+        pub const ENTER: u16 = 1;
+        pub const LEAVE: u16 = 2;
+        pub const MOTION: u16 = 3;
+        pub const DROP: u16 = 4;
+        pub const SELECTION: u16 = 5;
+    }
+    pub mod error {
+        pub const ROLE: u32 = 0;
+        pub const USED_SOURCE: u32 = 1;
+    }
+    pub static REQUESTS: &[MsgDesc] = &[
+        MsgDesc { name: "start_drag", args: &[Arg::ObjectNull(Some("wl_data_source")), Arg::Object(Some("wl_surface")), Arg::ObjectNull(Some("wl_surface")), Arg::Uint], destructor: false, since: 1 },
+        MsgDesc { name: "set_selection", args: &[Arg::ObjectNull(Some("wl_data_source")), Arg::Uint], destructor: false, since: 1 },
+        MsgDesc { name: "release", args: &[], destructor: true, since: 2 },
+    ];
+    pub static EVENTS: &[MsgDesc] = &[
+        MsgDesc { name: "data_offer", args: &[Arg::NewId(Some("wl_data_offer"))], destructor: false, since: 1 },
+        MsgDesc { name: "enter", args: &[Arg::Uint, Arg::Object(Some("wl_surface")), Arg::Fixed, Arg::Fixed, Arg::ObjectNull(Some("wl_data_offer"))], destructor: false, since: 1 },
+        MsgDesc { name: "leave", args: &[], destructor: false, since: 1 },
+        MsgDesc { name: "motion", args: &[Arg::Uint, Arg::Fixed, Arg::Fixed], destructor: false, since: 1 },
+        MsgDesc { name: "drop", args: &[], destructor: false, since: 1 },
+        MsgDesc { name: "selection", args: &[Arg::ObjectNull(Some("wl_data_offer"))], destructor: false, since: 1 },
+    ];
+    pub static INTERFACE: Interface = Interface { name: NAME, version: VERSION, requests: REQUESTS, events: EVENTS };
+}
+
+pub mod wl_data_device_manager {
+    use super::*;
+    pub const NAME: &str = "wl_data_device_manager";
+    pub const VERSION: u32 = 4;
+    pub mod req {
+        pub const CREATE_DATA_SOURCE: u16 = 0;
+        pub const GET_DATA_DEVICE: u16 = 1;
+        pub const RELEASE: u16 = 2;
+    }
+    pub mod ev {
+    }
+    pub mod dnd_action {
+        pub const NONE: u32 = 0;
+        pub const COPY: u32 = 1;
+        pub const MOVE: u32 = 2;
+        pub const ASK: u32 = 4;
+    }
+    pub static REQUESTS: &[MsgDesc] = &[
+        MsgDesc { name: "create_data_source", args: &[Arg::NewId(Some("wl_data_source"))], destructor: false, since: 1 },
+        MsgDesc { name: "get_data_device", args: &[Arg::NewId(Some("wl_data_device")), Arg::Object(Some("wl_seat"))], destructor: false, since: 1 },
+        MsgDesc { name: "release", args: &[], destructor: true, since: 4 },
+    ];
+    pub static EVENTS: &[MsgDesc] = &[
     ];
     pub static INTERFACE: Interface = Interface { name: NAME, version: VERSION, requests: REQUESTS, events: EVENTS };
 }
@@ -1467,6 +1613,627 @@ pub mod zxdg_toplevel_decoration_v1 {
     pub static INTERFACE: Interface = Interface { name: NAME, version: VERSION, requests: REQUESTS, events: EVENTS };
 }
 
+pub mod wp_cursor_shape_manager_v1 {
+    use super::*;
+    pub const NAME: &str = "wp_cursor_shape_manager_v1";
+    pub const VERSION: u32 = 2;
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+        pub const GET_POINTER: u16 = 1;
+        pub const GET_TABLET_TOOL_V2: u16 = 2;
+    }
+    pub mod ev {
+    }
+    pub static REQUESTS: &[MsgDesc] = &[
+        MsgDesc { name: "destroy", args: &[], destructor: true, since: 1 },
+        MsgDesc { name: "get_pointer", args: &[Arg::NewId(Some("wp_cursor_shape_device_v1")), Arg::Object(Some("wl_pointer"))], destructor: false, since: 1 },
+        MsgDesc { name: "get_tablet_tool_v2", args: &[Arg::NewId(Some("wp_cursor_shape_device_v1")), Arg::Object(Some("zwp_tablet_tool_v2"))], destructor: false, since: 1 },
+    ];
+    pub static EVENTS: &[MsgDesc] = &[
+    ];
+    pub static INTERFACE: Interface = Interface { name: NAME, version: VERSION, requests: REQUESTS, events: EVENTS };
+}
+
+pub mod wp_cursor_shape_device_v1 {
+    use super::*;
+    pub const NAME: &str = "wp_cursor_shape_device_v1";
+    pub const VERSION: u32 = 2;
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+        pub const SET_SHAPE: u16 = 1;
+    }
+    pub mod ev {
+    }
+    pub mod shape {
+        pub const DEFAULT: u32 = 1;
+        pub const CONTEXT_MENU: u32 = 2;
+        pub const HELP: u32 = 3;
+        pub const POINTER: u32 = 4;
+        pub const PROGRESS: u32 = 5;
+        pub const WAIT: u32 = 6;
+        pub const CELL: u32 = 7;
+        pub const CROSSHAIR: u32 = 8;
+        pub const TEXT: u32 = 9;
+        pub const VERTICAL_TEXT: u32 = 10;
+        pub const ALIAS: u32 = 11;
+        pub const COPY: u32 = 12;
+        pub const MOVE: u32 = 13;
+        pub const NO_DROP: u32 = 14;
+        pub const NOT_ALLOWED: u32 = 15;
+        pub const GRAB: u32 = 16;
+        pub const GRABBING: u32 = 17;
+        pub const E_RESIZE: u32 = 18;
+        pub const N_RESIZE: u32 = 19;
+        pub const NE_RESIZE: u32 = 20;
+        pub const NW_RESIZE: u32 = 21;
+        pub const S_RESIZE: u32 = 22;
+        pub const SE_RESIZE: u32 = 23;
+        pub const SW_RESIZE: u32 = 24;
+        pub const W_RESIZE: u32 = 25;
+        pub const EW_RESIZE: u32 = 26;
+        pub const NS_RESIZE: u32 = 27;
+        pub const NESW_RESIZE: u32 = 28;
+        pub const NWSE_RESIZE: u32 = 29;
+        pub const COL_RESIZE: u32 = 30;
+        pub const ROW_RESIZE: u32 = 31;
+        pub const ALL_SCROLL: u32 = 32;
+        pub const ZOOM_IN: u32 = 33;
+        pub const ZOOM_OUT: u32 = 34;
+        pub const DND_ASK: u32 = 35;
+        pub const ALL_RESIZE: u32 = 36;
+    }
+    pub mod error {
+        pub const INVALID_SHAPE: u32 = 1;
+    }
+    pub static REQUESTS: &[MsgDesc] = &[
+        MsgDesc { name: "destroy", args: &[], destructor: true, since: 1 },
+        MsgDesc { name: "set_shape", args: &[Arg::Uint, Arg::Uint], destructor: false, since: 1 },
+    ];
+    pub static EVENTS: &[MsgDesc] = &[
+    ];
+    pub static INTERFACE: Interface = Interface { name: NAME, version: VERSION, requests: REQUESTS, events: EVENTS };
+}
+
+pub mod xdg_toplevel_icon_manager_v1 {
+    use super::*;
+    pub const NAME: &str = "xdg_toplevel_icon_manager_v1";
+    pub const VERSION: u32 = 1;
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+        pub const CREATE_ICON: u16 = 1;
+        pub const SET_ICON: u16 = 2;
+    }
+    pub mod ev {
+        pub const ICON_SIZE: u16 = 0;
+        pub const DONE: u16 = 1;
+    }
+    pub static REQUESTS: &[MsgDesc] = &[
+        MsgDesc { name: "destroy", args: &[], destructor: true, since: 1 },
+        MsgDesc { name: "create_icon", args: &[Arg::NewId(Some("xdg_toplevel_icon_v1"))], destructor: false, since: 1 },
+        MsgDesc { name: "set_icon", args: &[Arg::Object(Some("xdg_toplevel")), Arg::ObjectNull(Some("xdg_toplevel_icon_v1"))], destructor: false, since: 1 },
+    ];
+    pub static EVENTS: &[MsgDesc] = &[
+        MsgDesc { name: "icon_size", args: &[Arg::Int], destructor: false, since: 1 },
+        MsgDesc { name: "done", args: &[], destructor: false, since: 1 },
+    ];
+    pub static INTERFACE: Interface = Interface { name: NAME, version: VERSION, requests: REQUESTS, events: EVENTS };
+}
+
+pub mod xdg_toplevel_icon_v1 {
+    use super::*;
+    pub const NAME: &str = "xdg_toplevel_icon_v1";
+    pub const VERSION: u32 = 1;
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+        pub const SET_NAME: u16 = 1;
+        pub const ADD_BUFFER: u16 = 2;
+    }
+    pub mod ev {
+    }
+    pub mod error {
+        pub const INVALID_BUFFER: u32 = 1;
+        pub const IMMUTABLE: u32 = 2;
+        pub const NO_BUFFER: u32 = 3;
+    }
+    pub static REQUESTS: &[MsgDesc] = &[
+        MsgDesc { name: "destroy", args: &[], destructor: true, since: 1 },
+        MsgDesc { name: "set_name", args: &[Arg::Str], destructor: false, since: 1 },
+        MsgDesc { name: "add_buffer", args: &[Arg::Object(Some("wl_buffer")), Arg::Int], destructor: false, since: 1 },
+    ];
+    pub static EVENTS: &[MsgDesc] = &[
+    ];
+    pub static INTERFACE: Interface = Interface { name: NAME, version: VERSION, requests: REQUESTS, events: EVENTS };
+}
+
+pub mod ext_data_control_manager_v1 {
+    use super::*;
+    pub const NAME: &str = "ext_data_control_manager_v1";
+    pub const VERSION: u32 = 1;
+    pub mod req {
+        pub const CREATE_DATA_SOURCE: u16 = 0;
+        pub const GET_DATA_DEVICE: u16 = 1;
+        pub const DESTROY: u16 = 2;
+    }
+    pub mod ev {
+    }
+    pub static REQUESTS: &[MsgDesc] = &[
+        MsgDesc { name: "create_data_source", args: &[Arg::NewId(Some("ext_data_control_source_v1"))], destructor: false, since: 1 },
+        MsgDesc { name: "get_data_device", args: &[Arg::NewId(Some("ext_data_control_device_v1")), Arg::Object(Some("wl_seat"))], destructor: false, since: 1 },
+        MsgDesc { name: "destroy", args: &[], destructor: true, since: 1 },
+    ];
+    pub static EVENTS: &[MsgDesc] = &[
+    ];
+    pub static INTERFACE: Interface = Interface { name: NAME, version: VERSION, requests: REQUESTS, events: EVENTS };
+}
+
+pub mod ext_data_control_device_v1 {
+    use super::*;
+    pub const NAME: &str = "ext_data_control_device_v1";
+    pub const VERSION: u32 = 1;
+    pub mod req {
+        pub const SET_SELECTION: u16 = 0;
+        pub const DESTROY: u16 = 1;
+        pub const SET_PRIMARY_SELECTION: u16 = 2;
+    }
+    pub mod ev {
+        pub const DATA_OFFER: u16 = 0;
+        pub const SELECTION: u16 = 1;
+        pub const FINISHED: u16 = 2;
+        pub const PRIMARY_SELECTION: u16 = 3;
+    }
+    pub mod error {
+        pub const USED_SOURCE: u32 = 1;
+    }
+    pub static REQUESTS: &[MsgDesc] = &[
+        MsgDesc { name: "set_selection", args: &[Arg::ObjectNull(Some("ext_data_control_source_v1"))], destructor: false, since: 1 },
+        MsgDesc { name: "destroy", args: &[], destructor: true, since: 1 },
+        MsgDesc { name: "set_primary_selection", args: &[Arg::ObjectNull(Some("ext_data_control_source_v1"))], destructor: false, since: 1 },
+    ];
+    pub static EVENTS: &[MsgDesc] = &[
+        MsgDesc { name: "data_offer", args: &[Arg::NewId(Some("ext_data_control_offer_v1"))], destructor: false, since: 1 },
+        MsgDesc { name: "selection", args: &[Arg::ObjectNull(Some("ext_data_control_offer_v1"))], destructor: false, since: 1 },
+        MsgDesc { name: "finished", args: &[], destructor: false, since: 1 },
+        MsgDesc { name: "primary_selection", args: &[Arg::ObjectNull(Some("ext_data_control_offer_v1"))], destructor: false, since: 1 },
+    ];
+    pub static INTERFACE: Interface = Interface { name: NAME, version: VERSION, requests: REQUESTS, events: EVENTS };
+}
+
+pub mod ext_data_control_source_v1 {
+    use super::*;
+    pub const NAME: &str = "ext_data_control_source_v1";
+    pub const VERSION: u32 = 1;
+    pub mod req {
+        pub const OFFER: u16 = 0;
+        pub const DESTROY: u16 = 1;
+    }
+    pub mod ev {
+        pub const SEND: u16 = 0;
+        pub const CANCELLED: u16 = 1;
+    }
+    pub mod error {
+        pub const INVALID_OFFER: u32 = 1;
+    }
+    pub static REQUESTS: &[MsgDesc] = &[
+        MsgDesc { name: "offer", args: &[Arg::Str], destructor: false, since: 1 },
+        MsgDesc { name: "destroy", args: &[], destructor: true, since: 1 },
+    ];
+    pub static EVENTS: &[MsgDesc] = &[
+        MsgDesc { name: "send", args: &[Arg::Str, Arg::Fd], destructor: false, since: 1 },
+        MsgDesc { name: "cancelled", args: &[], destructor: false, since: 1 },
+    ];
+    pub static INTERFACE: Interface = Interface { name: NAME, version: VERSION, requests: REQUESTS, events: EVENTS };
+}
+
+pub mod ext_data_control_offer_v1 {
+    use super::*;
+    pub const NAME: &str = "ext_data_control_offer_v1";
+    pub const VERSION: u32 = 1;
+    pub mod req {
+        pub const RECEIVE: u16 = 0;
+        pub const DESTROY: u16 = 1;
+    }
+    pub mod ev {
+        pub const OFFER: u16 = 0;
+    }
+    pub static REQUESTS: &[MsgDesc] = &[
+        MsgDesc { name: "receive", args: &[Arg::Str, Arg::Fd], destructor: false, since: 1 },
+        MsgDesc { name: "destroy", args: &[], destructor: true, since: 1 },
+    ];
+    pub static EVENTS: &[MsgDesc] = &[
+        MsgDesc { name: "offer", args: &[Arg::Str], destructor: false, since: 1 },
+    ];
+    pub static INTERFACE: Interface = Interface { name: NAME, version: VERSION, requests: REQUESTS, events: EVENTS };
+}
+
+pub mod zwlr_data_control_manager_v1 {
+    use super::*;
+    pub const NAME: &str = "zwlr_data_control_manager_v1";
+    pub const VERSION: u32 = 2;
+    pub mod req {
+        pub const CREATE_DATA_SOURCE: u16 = 0;
+        pub const GET_DATA_DEVICE: u16 = 1;
+        pub const DESTROY: u16 = 2;
+    }
+    pub mod ev {
+    }
+    pub static REQUESTS: &[MsgDesc] = &[
+        MsgDesc { name: "create_data_source", args: &[Arg::NewId(Some("zwlr_data_control_source_v1"))], destructor: false, since: 1 },
+        MsgDesc { name: "get_data_device", args: &[Arg::NewId(Some("zwlr_data_control_device_v1")), Arg::Object(Some("wl_seat"))], destructor: false, since: 1 },
+        MsgDesc { name: "destroy", args: &[], destructor: true, since: 1 },
+    ];
+    pub static EVENTS: &[MsgDesc] = &[
+    ];
+    pub static INTERFACE: Interface = Interface { name: NAME, version: VERSION, requests: REQUESTS, events: EVENTS };
+}
+
+pub mod zwlr_data_control_device_v1 {
+    use super::*;
+    pub const NAME: &str = "zwlr_data_control_device_v1";
+    pub const VERSION: u32 = 2;
+    pub mod req {
+        pub const SET_SELECTION: u16 = 0;
+        pub const DESTROY: u16 = 1;
+        pub const SET_PRIMARY_SELECTION: u16 = 2;
+    }
+    pub mod ev {
+        pub const DATA_OFFER: u16 = 0;
+        pub const SELECTION: u16 = 1;
+        pub const FINISHED: u16 = 2;
+        pub const PRIMARY_SELECTION: u16 = 3;
+    }
+    pub mod error {
+        pub const USED_SOURCE: u32 = 1;
+    }
+    pub static REQUESTS: &[MsgDesc] = &[
+        MsgDesc { name: "set_selection", args: &[Arg::ObjectNull(Some("zwlr_data_control_source_v1"))], destructor: false, since: 1 },
+        MsgDesc { name: "destroy", args: &[], destructor: true, since: 1 },
+        MsgDesc { name: "set_primary_selection", args: &[Arg::ObjectNull(Some("zwlr_data_control_source_v1"))], destructor: false, since: 2 },
+    ];
+    pub static EVENTS: &[MsgDesc] = &[
+        MsgDesc { name: "data_offer", args: &[Arg::NewId(Some("zwlr_data_control_offer_v1"))], destructor: false, since: 1 },
+        MsgDesc { name: "selection", args: &[Arg::ObjectNull(Some("zwlr_data_control_offer_v1"))], destructor: false, since: 1 },
+        MsgDesc { name: "finished", args: &[], destructor: false, since: 1 },
+        MsgDesc { name: "primary_selection", args: &[Arg::ObjectNull(Some("zwlr_data_control_offer_v1"))], destructor: false, since: 2 },
+    ];
+    pub static INTERFACE: Interface = Interface { name: NAME, version: VERSION, requests: REQUESTS, events: EVENTS };
+}
+
+pub mod zwlr_data_control_source_v1 {
+    use super::*;
+    pub const NAME: &str = "zwlr_data_control_source_v1";
+    pub const VERSION: u32 = 1;
+    pub mod req {
+        pub const OFFER: u16 = 0;
+        pub const DESTROY: u16 = 1;
+    }
+    pub mod ev {
+        pub const SEND: u16 = 0;
+        pub const CANCELLED: u16 = 1;
+    }
+    pub mod error {
+        pub const INVALID_OFFER: u32 = 1;
+    }
+    pub static REQUESTS: &[MsgDesc] = &[
+        MsgDesc { name: "offer", args: &[Arg::Str], destructor: false, since: 1 },
+        MsgDesc { name: "destroy", args: &[], destructor: true, since: 1 },
+    ];
+    pub static EVENTS: &[MsgDesc] = &[
+        MsgDesc { name: "send", args: &[Arg::Str, Arg::Fd], destructor: false, since: 1 },
+        MsgDesc { name: "cancelled", args: &[], destructor: false, since: 1 },
+    ];
+    pub static INTERFACE: Interface = Interface { name: NAME, version: VERSION, requests: REQUESTS, events: EVENTS };
+}
+
+pub mod zwlr_data_control_offer_v1 {
+    use super::*;
+    pub const NAME: &str = "zwlr_data_control_offer_v1";
+    pub const VERSION: u32 = 1;
+    pub mod req {
+        pub const RECEIVE: u16 = 0;
+        pub const DESTROY: u16 = 1;
+    }
+    pub mod ev {
+        pub const OFFER: u16 = 0;
+    }
+    pub static REQUESTS: &[MsgDesc] = &[
+        MsgDesc { name: "receive", args: &[Arg::Str, Arg::Fd], destructor: false, since: 1 },
+        MsgDesc { name: "destroy", args: &[], destructor: true, since: 1 },
+    ];
+    pub static EVENTS: &[MsgDesc] = &[
+        MsgDesc { name: "offer", args: &[Arg::Str], destructor: false, since: 1 },
+    ];
+    pub static INTERFACE: Interface = Interface { name: NAME, version: VERSION, requests: REQUESTS, events: EVENTS };
+}
+
+pub mod zwp_primary_selection_device_manager_v1 {
+    use super::*;
+    pub const NAME: &str = "zwp_primary_selection_device_manager_v1";
+    pub const VERSION: u32 = 1;
+    pub mod req {
+        pub const CREATE_SOURCE: u16 = 0;
+        pub const GET_DEVICE: u16 = 1;
+        pub const DESTROY: u16 = 2;
+    }
+    pub mod ev {
+    }
+    pub static REQUESTS: &[MsgDesc] = &[
+        MsgDesc { name: "create_source", args: &[Arg::NewId(Some("zwp_primary_selection_source_v1"))], destructor: false, since: 1 },
+        MsgDesc { name: "get_device", args: &[Arg::NewId(Some("zwp_primary_selection_device_v1")), Arg::Object(Some("wl_seat"))], destructor: false, since: 1 },
+        MsgDesc { name: "destroy", args: &[], destructor: true, since: 1 },
+    ];
+    pub static EVENTS: &[MsgDesc] = &[
+    ];
+    pub static INTERFACE: Interface = Interface { name: NAME, version: VERSION, requests: REQUESTS, events: EVENTS };
+}
+
+pub mod zwp_primary_selection_device_v1 {
+    use super::*;
+    pub const NAME: &str = "zwp_primary_selection_device_v1";
+    pub const VERSION: u32 = 1;
+    pub mod req {
+        pub const SET_SELECTION: u16 = 0;
+        pub const DESTROY: u16 = 1;
+    }
+    pub mod ev {
+        pub const DATA_OFFER: u16 = 0;
+        pub const SELECTION: u16 = 1;
+    }
+    pub static REQUESTS: &[MsgDesc] = &[
+        MsgDesc { name: "set_selection", args: &[Arg::ObjectNull(Some("zwp_primary_selection_source_v1")), Arg::Uint], destructor: false, since: 1 },
+        MsgDesc { name: "destroy", args: &[], destructor: true, since: 1 },
+    ];
+    pub static EVENTS: &[MsgDesc] = &[
+        MsgDesc { name: "data_offer", args: &[Arg::NewId(Some("zwp_primary_selection_offer_v1"))], destructor: false, since: 1 },
+        MsgDesc { name: "selection", args: &[Arg::ObjectNull(Some("zwp_primary_selection_offer_v1"))], destructor: false, since: 1 },
+    ];
+    pub static INTERFACE: Interface = Interface { name: NAME, version: VERSION, requests: REQUESTS, events: EVENTS };
+}
+
+pub mod zwp_primary_selection_source_v1 {
+    use super::*;
+    pub const NAME: &str = "zwp_primary_selection_source_v1";
+    pub const VERSION: u32 = 1;
+    pub mod req {
+        pub const OFFER: u16 = 0;
+        pub const DESTROY: u16 = 1;
+    }
+    pub mod ev {
+        pub const SEND: u16 = 0;
+        pub const CANCELLED: u16 = 1;
+    }
+    pub static REQUESTS: &[MsgDesc] = &[
+        MsgDesc { name: "offer", args: &[Arg::Str], destructor: false, since: 1 },
+        MsgDesc { name: "destroy", args: &[], destructor: true, since: 1 },
+    ];
+    pub static EVENTS: &[MsgDesc] = &[
+        MsgDesc { name: "send", args: &[Arg::Str, Arg::Fd], destructor: false, since: 1 },
+        MsgDesc { name: "cancelled", args: &[], destructor: false, since: 1 },
+    ];
+    pub static INTERFACE: Interface = Interface { name: NAME, version: VERSION, requests: REQUESTS, events: EVENTS };
+}
+
+pub mod zwp_primary_selection_offer_v1 {
+    use super::*;
+    pub const NAME: &str = "zwp_primary_selection_offer_v1";
+    pub const VERSION: u32 = 1;
+    pub mod req {
+        pub const RECEIVE: u16 = 0;
+        pub const DESTROY: u16 = 1;
+    }
+    pub mod ev {
+        pub const OFFER: u16 = 0;
+    }
+    pub static REQUESTS: &[MsgDesc] = &[
+        MsgDesc { name: "receive", args: &[Arg::Str, Arg::Fd], destructor: false, since: 1 },
+        MsgDesc { name: "destroy", args: &[], destructor: true, since: 1 },
+    ];
+    pub static EVENTS: &[MsgDesc] = &[
+        MsgDesc { name: "offer", args: &[Arg::Str], destructor: false, since: 1 },
+    ];
+    pub static INTERFACE: Interface = Interface { name: NAME, version: VERSION, requests: REQUESTS, events: EVENTS };
+}
+
+pub mod zwlr_layer_shell_v1 {
+    use super::*;
+    pub const NAME: &str = "zwlr_layer_shell_v1";
+    pub const VERSION: u32 = 5;
+    pub mod req {
+        pub const GET_LAYER_SURFACE: u16 = 0;
+        pub const DESTROY: u16 = 1;
+    }
+    pub mod ev {
+    }
+    pub mod error {
+        pub const ROLE: u32 = 0;
+        pub const INVALID_LAYER: u32 = 1;
+        pub const ALREADY_CONSTRUCTED: u32 = 2;
+    }
+    pub mod layer {
+        pub const BACKGROUND: u32 = 0;
+        pub const BOTTOM: u32 = 1;
+        pub const TOP: u32 = 2;
+        pub const OVERLAY: u32 = 3;
+    }
+    pub static REQUESTS: &[MsgDesc] = &[
+        MsgDesc { name: "get_layer_surface", args: &[Arg::NewId(Some("zwlr_layer_surface_v1")), Arg::Object(Some("wl_surface")), Arg::ObjectNull(Some("wl_output")), Arg::Uint, Arg::Str], destructor: false, since: 1 },
+        MsgDesc { name: "destroy", args: &[], destructor: true, since: 3 },
+    ];
+    pub static EVENTS: &[MsgDesc] = &[
+    ];
+    pub static INTERFACE: Interface = Interface { name: NAME, version: VERSION, requests: REQUESTS, events: EVENTS };
+}
+
+pub mod zwlr_layer_surface_v1 {
+    use super::*;
+    pub const NAME: &str = "zwlr_layer_surface_v1";
+    pub const VERSION: u32 = 5;
+    pub mod req {
+        pub const SET_SIZE: u16 = 0;
+        pub const SET_ANCHOR: u16 = 1;
+        pub const SET_EXCLUSIVE_ZONE: u16 = 2;
+        pub const SET_MARGIN: u16 = 3;
+        pub const SET_KEYBOARD_INTERACTIVITY: u16 = 4;
+        pub const GET_POPUP: u16 = 5;
+        pub const ACK_CONFIGURE: u16 = 6;
+        pub const DESTROY: u16 = 7;
+        pub const SET_LAYER: u16 = 8;
+        pub const SET_EXCLUSIVE_EDGE: u16 = 9;
+    }
+    pub mod ev {
+        pub const CONFIGURE: u16 = 0;
+        pub const CLOSED: u16 = 1;
+    }
+    pub mod keyboard_interactivity {
+        pub const NONE: u32 = 0;
+        pub const EXCLUSIVE: u32 = 1;
+        pub const ON_DEMAND: u32 = 2;
+    }
+    pub mod error {
+        pub const INVALID_SURFACE_STATE: u32 = 0;
+        pub const INVALID_SIZE: u32 = 1;
+        pub const INVALID_ANCHOR: u32 = 2;
+        pub const INVALID_KEYBOARD_INTERACTIVITY: u32 = 3;
+        pub const INVALID_EXCLUSIVE_EDGE: u32 = 4;
+    }
+    pub mod anchor {
+        pub const TOP: u32 = 1;
+        pub const BOTTOM: u32 = 2;
+        pub const LEFT: u32 = 4;
+        pub const RIGHT: u32 = 8;
+    }
+    pub static REQUESTS: &[MsgDesc] = &[
+        MsgDesc { name: "set_size", args: &[Arg::Uint, Arg::Uint], destructor: false, since: 1 },
+        MsgDesc { name: "set_anchor", args: &[Arg::Uint], destructor: false, since: 1 },
+        MsgDesc { name: "set_exclusive_zone", args: &[Arg::Int], destructor: false, since: 1 },
+        MsgDesc { name: "set_margin", args: &[Arg::Int, Arg::Int, Arg::Int, Arg::Int], destructor: false, since: 1 },
+        MsgDesc { name: "set_keyboard_interactivity", args: &[Arg::Uint], destructor: false, since: 1 },
+        MsgDesc { name: "get_popup", args: &[Arg::Object(Some("xdg_popup"))], destructor: false, since: 1 },
+        MsgDesc { name: "ack_configure", args: &[Arg::Uint], destructor: false, since: 1 },
+        MsgDesc { name: "destroy", args: &[], destructor: true, since: 1 },
+        MsgDesc { name: "set_layer", args: &[Arg::Uint], destructor: false, since: 2 },
+        MsgDesc { name: "set_exclusive_edge", args: &[Arg::Uint], destructor: false, since: 5 },
+    ];
+    pub static EVENTS: &[MsgDesc] = &[
+        MsgDesc { name: "configure", args: &[Arg::Uint, Arg::Uint, Arg::Uint], destructor: false, since: 1 },
+        MsgDesc { name: "closed", args: &[], destructor: false, since: 1 },
+    ];
+    pub static INTERFACE: Interface = Interface { name: NAME, version: VERSION, requests: REQUESTS, events: EVENTS };
+}
+
+pub mod zwp_pointer_constraints_v1 {
+    use super::*;
+    pub const NAME: &str = "zwp_pointer_constraints_v1";
+    pub const VERSION: u32 = 1;
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+        pub const LOCK_POINTER: u16 = 1;
+        pub const CONFINE_POINTER: u16 = 2;
+    }
+    pub mod ev {
+    }
+    pub mod error {
+        pub const ALREADY_CONSTRAINED: u32 = 1;
+    }
+    pub mod lifetime {
+        pub const ONESHOT: u32 = 1;
+        pub const PERSISTENT: u32 = 2;
+    }
+    pub static REQUESTS: &[MsgDesc] = &[
+        MsgDesc { name: "destroy", args: &[], destructor: true, since: 1 },
+        MsgDesc { name: "lock_pointer", args: &[Arg::NewId(Some("zwp_locked_pointer_v1")), Arg::Object(Some("wl_surface")), Arg::Object(Some("wl_pointer")), Arg::ObjectNull(Some("wl_region")), Arg::Uint], destructor: false, since: 1 },
+        MsgDesc { name: "confine_pointer", args: &[Arg::NewId(Some("zwp_confined_pointer_v1")), Arg::Object(Some("wl_surface")), Arg::Object(Some("wl_pointer")), Arg::ObjectNull(Some("wl_region")), Arg::Uint], destructor: false, since: 1 },
+    ];
+    pub static EVENTS: &[MsgDesc] = &[
+    ];
+    pub static INTERFACE: Interface = Interface { name: NAME, version: VERSION, requests: REQUESTS, events: EVENTS };
+}
+
+pub mod zwp_locked_pointer_v1 {
+    use super::*;
+    pub const NAME: &str = "zwp_locked_pointer_v1";
+    pub const VERSION: u32 = 1;
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+        pub const SET_CURSOR_POSITION_HINT: u16 = 1;
+        pub const SET_REGION: u16 = 2;
+    }
+    pub mod ev {
+        pub const LOCKED: u16 = 0;
+        pub const UNLOCKED: u16 = 1;
+    }
+    pub static REQUESTS: &[MsgDesc] = &[
+        MsgDesc { name: "destroy", args: &[], destructor: true, since: 1 },
+        MsgDesc { name: "set_cursor_position_hint", args: &[Arg::Fixed, Arg::Fixed], destructor: false, since: 1 },
+        MsgDesc { name: "set_region", args: &[Arg::ObjectNull(Some("wl_region"))], destructor: false, since: 1 },
+    ];
+    pub static EVENTS: &[MsgDesc] = &[
+        MsgDesc { name: "locked", args: &[], destructor: false, since: 1 },
+        MsgDesc { name: "unlocked", args: &[], destructor: false, since: 1 },
+    ];
+    pub static INTERFACE: Interface = Interface { name: NAME, version: VERSION, requests: REQUESTS, events: EVENTS };
+}
+
+pub mod zwp_confined_pointer_v1 {
+    use super::*;
+    pub const NAME: &str = "zwp_confined_pointer_v1";
+    pub const VERSION: u32 = 1;
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+        pub const SET_REGION: u16 = 1;
+    }
+    pub mod ev {
+        pub const CONFINED: u16 = 0;
+        pub const UNCONFINED: u16 = 1;
+    }
+    pub static REQUESTS: &[MsgDesc] = &[
+        MsgDesc { name: "destroy", args: &[], destructor: true, since: 1 },
+        MsgDesc { name: "set_region", args: &[Arg::ObjectNull(Some("wl_region"))], destructor: false, since: 1 },
+    ];
+    pub static EVENTS: &[MsgDesc] = &[
+        MsgDesc { name: "confined", args: &[], destructor: false, since: 1 },
+        MsgDesc { name: "unconfined", args: &[], destructor: false, since: 1 },
+    ];
+    pub static INTERFACE: Interface = Interface { name: NAME, version: VERSION, requests: REQUESTS, events: EVENTS };
+}
+
+pub mod zwp_relative_pointer_manager_v1 {
+    use super::*;
+    pub const NAME: &str = "zwp_relative_pointer_manager_v1";
+    pub const VERSION: u32 = 1;
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+        pub const GET_RELATIVE_POINTER: u16 = 1;
+    }
+    pub mod ev {
+    }
+    pub static REQUESTS: &[MsgDesc] = &[
+        MsgDesc { name: "destroy", args: &[], destructor: true, since: 1 },
+        MsgDesc { name: "get_relative_pointer", args: &[Arg::NewId(Some("zwp_relative_pointer_v1")), Arg::Object(Some("wl_pointer"))], destructor: false, since: 1 },
+    ];
+    pub static EVENTS: &[MsgDesc] = &[
+    ];
+    pub static INTERFACE: Interface = Interface { name: NAME, version: VERSION, requests: REQUESTS, events: EVENTS };
+}
+
+pub mod zwp_relative_pointer_v1 {
+    use super::*;
+    pub const NAME: &str = "zwp_relative_pointer_v1";
+    pub const VERSION: u32 = 1;
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+    }
+    pub mod ev {
+        pub const RELATIVE_MOTION: u16 = 0;
+    }
+    pub static REQUESTS: &[MsgDesc] = &[
+        MsgDesc { name: "destroy", args: &[], destructor: true, since: 1 },
+    ];
+    pub static EVENTS: &[MsgDesc] = &[
+        MsgDesc { name: "relative_motion", args: &[Arg::Uint, Arg::Uint, Arg::Fixed, Arg::Fixed, Arg::Fixed, Arg::Fixed], destructor: false, since: 1 },
+    ];
+    pub static INTERFACE: Interface = Interface { name: NAME, version: VERSION, requests: REQUESTS, events: EVENTS };
+}
+
 /// Every interface above, by name.
 pub fn interface_by_name(name: &str) -> Option<&'static Interface> {
     Some(match name {
@@ -1486,6 +2253,10 @@ pub fn interface_by_name(name: &str) -> Option<&'static Interface> {
         "wl_pointer" => &wl_pointer::INTERFACE,
         "wl_keyboard" => &wl_keyboard::INTERFACE,
         "wl_touch" => &wl_touch::INTERFACE,
+        "wl_data_offer" => &wl_data_offer::INTERFACE,
+        "wl_data_source" => &wl_data_source::INTERFACE,
+        "wl_data_device" => &wl_data_device::INTERFACE,
+        "wl_data_device_manager" => &wl_data_device_manager::INTERFACE,
         "xdg_wm_base" => &xdg_wm_base::INTERFACE,
         "xdg_surface" => &xdg_surface::INTERFACE,
         "xdg_toplevel" => &xdg_toplevel::INTERFACE,
@@ -1510,6 +2281,29 @@ pub fn interface_by_name(name: &str) -> Option<&'static Interface> {
         "zwp_virtual_keyboard_v1" => &zwp_virtual_keyboard_v1::INTERFACE,
         "zxdg_decoration_manager_v1" => &zxdg_decoration_manager_v1::INTERFACE,
         "zxdg_toplevel_decoration_v1" => &zxdg_toplevel_decoration_v1::INTERFACE,
+        "wp_cursor_shape_manager_v1" => &wp_cursor_shape_manager_v1::INTERFACE,
+        "wp_cursor_shape_device_v1" => &wp_cursor_shape_device_v1::INTERFACE,
+        "xdg_toplevel_icon_manager_v1" => &xdg_toplevel_icon_manager_v1::INTERFACE,
+        "xdg_toplevel_icon_v1" => &xdg_toplevel_icon_v1::INTERFACE,
+        "ext_data_control_manager_v1" => &ext_data_control_manager_v1::INTERFACE,
+        "ext_data_control_device_v1" => &ext_data_control_device_v1::INTERFACE,
+        "ext_data_control_source_v1" => &ext_data_control_source_v1::INTERFACE,
+        "ext_data_control_offer_v1" => &ext_data_control_offer_v1::INTERFACE,
+        "zwlr_data_control_manager_v1" => &zwlr_data_control_manager_v1::INTERFACE,
+        "zwlr_data_control_device_v1" => &zwlr_data_control_device_v1::INTERFACE,
+        "zwlr_data_control_source_v1" => &zwlr_data_control_source_v1::INTERFACE,
+        "zwlr_data_control_offer_v1" => &zwlr_data_control_offer_v1::INTERFACE,
+        "zwp_primary_selection_device_manager_v1" => &zwp_primary_selection_device_manager_v1::INTERFACE,
+        "zwp_primary_selection_device_v1" => &zwp_primary_selection_device_v1::INTERFACE,
+        "zwp_primary_selection_source_v1" => &zwp_primary_selection_source_v1::INTERFACE,
+        "zwp_primary_selection_offer_v1" => &zwp_primary_selection_offer_v1::INTERFACE,
+        "zwlr_layer_shell_v1" => &zwlr_layer_shell_v1::INTERFACE,
+        "zwlr_layer_surface_v1" => &zwlr_layer_surface_v1::INTERFACE,
+        "zwp_pointer_constraints_v1" => &zwp_pointer_constraints_v1::INTERFACE,
+        "zwp_locked_pointer_v1" => &zwp_locked_pointer_v1::INTERFACE,
+        "zwp_confined_pointer_v1" => &zwp_confined_pointer_v1::INTERFACE,
+        "zwp_relative_pointer_manager_v1" => &zwp_relative_pointer_manager_v1::INTERFACE,
+        "zwp_relative_pointer_v1" => &zwp_relative_pointer_v1::INTERFACE,
         _ => return None,
     })
 }
@@ -1531,6 +2325,10 @@ pub static ALL: &[&Interface] = &[
     &wl_pointer::INTERFACE,
     &wl_keyboard::INTERFACE,
     &wl_touch::INTERFACE,
+    &wl_data_offer::INTERFACE,
+    &wl_data_source::INTERFACE,
+    &wl_data_device::INTERFACE,
+    &wl_data_device_manager::INTERFACE,
     &xdg_wm_base::INTERFACE,
     &xdg_surface::INTERFACE,
     &xdg_toplevel::INTERFACE,
@@ -1555,4 +2353,27 @@ pub static ALL: &[&Interface] = &[
     &zwp_virtual_keyboard_v1::INTERFACE,
     &zxdg_decoration_manager_v1::INTERFACE,
     &zxdg_toplevel_decoration_v1::INTERFACE,
+    &wp_cursor_shape_manager_v1::INTERFACE,
+    &wp_cursor_shape_device_v1::INTERFACE,
+    &xdg_toplevel_icon_manager_v1::INTERFACE,
+    &xdg_toplevel_icon_v1::INTERFACE,
+    &ext_data_control_manager_v1::INTERFACE,
+    &ext_data_control_device_v1::INTERFACE,
+    &ext_data_control_source_v1::INTERFACE,
+    &ext_data_control_offer_v1::INTERFACE,
+    &zwlr_data_control_manager_v1::INTERFACE,
+    &zwlr_data_control_device_v1::INTERFACE,
+    &zwlr_data_control_source_v1::INTERFACE,
+    &zwlr_data_control_offer_v1::INTERFACE,
+    &zwp_primary_selection_device_manager_v1::INTERFACE,
+    &zwp_primary_selection_device_v1::INTERFACE,
+    &zwp_primary_selection_source_v1::INTERFACE,
+    &zwp_primary_selection_offer_v1::INTERFACE,
+    &zwlr_layer_shell_v1::INTERFACE,
+    &zwlr_layer_surface_v1::INTERFACE,
+    &zwp_pointer_constraints_v1::INTERFACE,
+    &zwp_locked_pointer_v1::INTERFACE,
+    &zwp_confined_pointer_v1::INTERFACE,
+    &zwp_relative_pointer_manager_v1::INTERFACE,
+    &zwp_relative_pointer_v1::INTERFACE,
 ];

@@ -14,6 +14,7 @@ use crate::common::{perm, userhandle as uh, Caller, Exception, JResult, Permissi
 use std::collections::BTreeMap;
 
 pub const ROLE_ASSISTANT: &str = "android.app.role.ASSISTANT";
+pub const ROLE_SYSTEM_GALLERY: &str = "android.app.role.SYSTEM_GALLERY";
 pub const ROLE_BROWSER: &str = "android.app.role.BROWSER";
 pub const ROLE_DIALER: &str = "android.app.role.DIALER";
 pub const ROLE_SMS: &str = "android.app.role.SMS";
@@ -32,6 +33,7 @@ pub const MANAGE_HOLDERS_FLAG_DONT_KILL_APP: i32 = 1;
 /// `(role, exclusive, needs telephony)`
 const ROLES: &[(&str, bool, bool)] = &[
     (ROLE_ASSISTANT, true, false),
+    (ROLE_SYSTEM_GALLERY, true, false),
     (ROLE_BROWSER, true, false),
     (ROLE_DIALER, true, true),
     (ROLE_SMS, true, true),
@@ -115,6 +117,10 @@ impl RoleManagerCore {
             }
             e.push(package.to_string());
         }
+    }
+    /// Seed "nobody holds this role" (a configured `none`, docs/core/desktop-bridges.md): removes the seeded holder, does not notify.
+    pub fn seed_clear(&mut self, role: &str, user_id: i32) {
+        self.holders.insert((user_id, role.to_string()), Vec::new());
     }
     fn is_exclusive(role: &str) -> bool {
         ROLES.iter().find(|r| r.0 == role).map(|r| r.1).unwrap_or(true)
@@ -456,7 +462,7 @@ mod tests {
     fn telephony_config_enables_telephony_roles() {
         let c = RoleManagerCore::new(RoleConfig { telephony: true });
         assert!(c.is_role_available(ROLE_SMS) && c.is_role_available(ROLE_DIALER) && c.is_role_available(ROLE_EMERGENCY));
-        assert_eq!(c.known_roles().len(), 14);
+        assert_eq!(c.known_roles().len(), 15, "the 14 of roles.xml + SYSTEM_GALLERY (the desktop bridges' gallery default)");
     }
 
     #[test]

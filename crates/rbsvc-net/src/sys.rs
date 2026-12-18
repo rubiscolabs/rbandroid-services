@@ -16,7 +16,8 @@ use rbnet::consts::{NET_CAPABILITY_INTERNET, NET_CAPABILITY_NOT_METERED, NET_CAP
 use rbnet::host::{CallbackId, Caller, Effect, NetdOp};
 use rbnet::policy::{EthernetService, NetworkPolicyService, NetworkStatsService, PolicyEvent, TetheringService, WifiService};
 use rbnet::rbnetd::Rbnetd;
-use rbnet::vpn::VpnStatus;
+use rbnet::host::NetResult;
+use rbnet::vpn::{ScopeAuthority, ScopeOutcome, VpnScope, VpnStatus};
 use rbnet::{ConnectivityService, HostNetwork};
 
 use crate::env::NetEnv;
@@ -36,6 +37,11 @@ pub trait EffectSink: Send + Sync {
 /// without any installed prompt every request is denied at once.
 pub trait VpnConsentPrompt: Send + Sync {
     fn request_vpn_consent(&self, package: &str, user_id: i32);
+    /// "`package` wants to route your whole device": somebody other than the shell asked for `VpnScope::System`. The answer comes
+    /// back through [`NetSystem::vpn_scope_consent_result`]. The default refuses at once (nobody to ask, nothing changes).
+    fn request_vpn_scope_consent(&self, package: &str, user_id: i32) {
+        let _ = (package, user_id);
+    }
 }
 
 /// A prompt that records the requests (tests).
@@ -44,6 +50,9 @@ pub struct RecordingVpnPrompt(pub Mutex<Vec<(String, i32)>>);
 impl VpnConsentPrompt for RecordingVpnPrompt {
     fn request_vpn_consent(&self, package: &str, user_id: i32) {
         self.0.lock().unwrap().push((package.to_string(), user_id));
+    }
+    fn request_vpn_scope_consent(&self, package: &str, user_id: i32) {
+        self.0.lock().unwrap().push((format!("scope:{package}"), user_id));
     }
 }
 
@@ -108,6 +117,9 @@ pub struct NetOptions {
     pub kernel_tun: bool,
     /// JSON written on every `VpnStatusChanged` for `rbandroid-vpnd`.
     pub vpn_status_file: Option<PathBuf>,
+    /// Where the VPN settings persist (consent, always-on, system-scope consent, app exclusions): one file per key
+    /// (`rbnet::vpn::DirStore`). `None` = in memory only.
+    pub state_dir: Option<PathBuf>,
 }
 
 /// The part of the default network that consumers such as the job scheduler care about.
@@ -129,11 +141,12 @@ pub struct DefaultNetwork {
 }
 
 type DefaultWatcher = Box<dyn Fn(&DefaultNetwork) + Send + Sync>;
+type VpnWatcher = Box<dyn Fn(&[VpnStatus]) + Send + Sync>;
 
 pub struct NetSystem {
     core: Mutex<SendCore>,
     pub env: Arc<dyn NetEnv>,
-    sink: Arc<dyn EffectSink>,
+    sink: Mutex<Arc<dyn EffectSink>>,
     vpn_prompt: Mutex<Option<Arc<dyn VpnConsentPrompt>>>,
     pub rbnetd: OnceLock<Arc<Rbnetd>>,
     regs: Mutex<Regs>,
@@ -146,6 +159,8 @@ pub struct NetSystem {
     pub identity_override: Mutex<Option<(i32, i32)>>,
     watchers: Mutex<Vec<DefaultWatcher>>,
     last_default: Mutex<Option<DefaultNetwork>>,
+    vpn_watchers: Mutex<Vec<VpnWatcher>>,
+    last_vpns: Mutex<Option<Vec<VpnStatus>>>,
     pub log: Box<dyn Fn(&str) + Send + Sync>,
 }
 
@@ -167,6 +182,9 @@ impl NetSystem {
         if opts.kernel_tun {
             cs.set_tun_device(Box::new(rbnet::tun::KernelTun::new()));
         }
+        if let Some(dir) = &opts.state_dir {
+            cs.set_store(Box::new(rbnet::vpn::DirStore::new(dir)));
+        }
         let core = Core {
             cs,
             policy: NetworkPolicyService::new(),
@@ -178,7 +196,7 @@ impl NetSystem {
         Arc::new_cyclic(|w| NetSystem {
             core: Mutex::new(SendCore(core)),
             env,
-            sink,
+            sink: Mutex::new(sink),
             vpn_prompt: Mutex::new(None),
             rbnetd: OnceLock::new(),
             regs: Mutex::new(Regs { next: 1, ..Default::default() }),
@@ -190,6 +208,8 @@ impl NetSystem {
             identity_override: Mutex::new(None),
             watchers: Mutex::new(Vec::new()),
             last_default: Mutex::new(None),
+            vpn_watchers: Mutex::new(Vec::new()),
+            last_vpns: Mutex::new(None),
             log: Box::new(|m| eprintln!("rbsvc-net: {m}")),
         })
     }
@@ -210,6 +230,9 @@ impl NetSystem {
             Err(e) => (self.log)(&format!("rbnetd unavailable: {e}")),
         }
         self.poll_host();
+        if self.opts.kernel_tun {
+            self.watch_links();
+        }
         let w = Arc::downgrade(self);
         std::thread::Builder::new()
             .name("rbnet-timer".into())
@@ -226,6 +249,38 @@ impl NetSystem {
                 }
             })
             .ok();
+    }
+
+    /// `INetworkManagementEventObserver.interfaceRemoved` of `Vpn.java`: the kernel tells (rtnetlink `RTM_DELLINK`) that an interface is gone.
+    /// A VPN app that closed its tun fd, crashed or was killed takes its tun device with it: the VPN network must go away too (it used to
+    /// stay registered, pointing at nothing), `VpnService.onRevoke` is not called (the app is dead) and the host side follows through
+    /// `watch_vpns`.
+    fn watch_links(self: &Arc<Self>) {
+        let w = Arc::downgrade(self);
+        let spawned = std::thread::Builder::new().name("rbnet-links".into()).spawn(move || {
+            let Ok(mut mon) = rbnet::rtnl::LinkMonitor::open() else { return };
+            loop {
+                match mon.read_events() {
+                    Ok(events) => {
+                        let Some(s) = w.upgrade() else { return };
+                        for e in events.into_iter().filter(|e| e.deleted) {
+                            s.with_core(|c, _| c.cs.vpn_interface_removed(&e.name));
+                            s.refresh_netd();
+                        }
+                    }
+                    // the 5 s receive timeout
+                    Err(e) if matches!(e.raw_os_error(), Some(libc::EAGAIN) | Some(libc::EINTR)) => {
+                        if w.upgrade().is_none() {
+                            return;
+                        }
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            (self.log)(&format!("link monitor: {e}"));
+        }
     }
 
     /// Plug a tun device factory (tests: `FakeTun`; production: `KernelTun` through `NetOptions::kernel_tun`).
@@ -277,18 +332,40 @@ impl NetSystem {
                 }
                 Effect::Netd(op) => self.apply_netd(&[op]),
                 Effect::RequestVpnConsent { .. } => {
-                    self.sink.handle(&e);
+                    self.sink().handle(&e);
                     if let Effect::RequestVpnConsent { package, user_id } = &e {
                         self.ask_vpn_consent(package, *user_id);
                     }
                 }
                 Effect::VpnStatusChanged { .. } => {
                     self.write_vpn_status();
-                    self.sink.handle(&e);
+                    self.sink().handle(&e);
+                    self.notify_vpn_watchers();
                 }
-                other => self.sink.handle(&other),
+                Effect::RequestVpnScopeConsent { .. } => {
+                    self.sink().handle(&e);
+                    if let Effect::RequestVpnScopeConsent { package, user_id } = &e {
+                        self.ask_vpn_scope_consent(package, *user_id);
+                    }
+                }
+                Effect::VpnScopeChanged { .. } => {
+                    self.sink().handle(&e);
+                    self.write_vpn_status();
+                    self.notify_vpn_watchers();
+                }
+                other => self.sink().handle(&other),
             }
         }
+    }
+
+    fn sink(&self) -> Arc<dyn EffectSink> {
+        self.sink.lock().unwrap().clone()
+    }
+
+    /// Replaces the effect sink (the integrator that needs the activity manager, which is built after this system: binding / revoking the
+    /// VPN service, broadcasts...).
+    pub fn set_effect_sink(&self, sink: Arc<dyn EffectSink>) {
+        *self.sink.lock().unwrap() = sink;
     }
 
     /// Installs the shell's consent dialog (see [`VpnConsentPrompt`]); replaces an earlier one.
@@ -307,6 +384,55 @@ impl NetSystem {
             Some(p) => p.request_vpn_consent(package, user_id),
             // nobody to ask: refused now, so the request is not left pending (and the app may ask again)
             None => self.vpn_consent_result(user_id, package, false),
+        }
+    }
+
+    fn ask_vpn_scope_consent(&self, package: &str, user_id: i32) {
+        let prompt = self.vpn_prompt.lock().unwrap().clone();
+        match prompt {
+            Some(p) => p.request_vpn_scope_consent(package, user_id),
+            // nobody to ask: refused (the VPN stays Android-only)
+            None => self.vpn_scope_consent_result(user_id, package, false),
+        }
+    }
+
+    /// The user's answer to "`package` wants to route your whole device" (`ConnectivityService::vpn_scope_consent_result`).
+    pub fn vpn_scope_consent_result(&self, user_id: i32, package: &str, granted: bool) {
+        self.with_core(|c, _| c.cs.vpn_scope_consent_result(user_id, package, granted));
+    }
+
+    /// Offers the running VPN to the whole system or back to Android only (see `rbnet::vpn::VpnScope`).
+    pub fn set_vpn_scope(&self, user_id: i32, scope: VpnScope, authority: ScopeAuthority, remember: bool) -> NetResult<ScopeOutcome> {
+        self.with_core(|c, _| c.cs.set_vpn_scope(user_id, scope, authority, remember))
+    }
+
+    /// The shell's "disconnect" for the running VPN: the app's `VpnService.onRevoke` is called and its tunnel removed.
+    pub fn disconnect_vpn(&self, user_id: i32) -> bool {
+        self.with_core(|c, h| c.cs.disconnect_vpn(h, user_id))
+    }
+
+    /// Every running VPN (one per device user).
+    pub fn vpn_statuses(&self) -> Vec<VpnStatus> {
+        self.core.lock().unwrap().0.cs.vpn_statuses()
+    }
+
+    /// Calls `f` now and whenever a VPN comes, goes or changes (status, scope, addresses, routes): outside every lock.
+    pub fn watch_vpns(&self, f: impl Fn(&[VpnStatus]) + Send + Sync + 'static) {
+        f(&self.vpn_statuses());
+        self.vpn_watchers.lock().unwrap().push(Box::new(f));
+    }
+
+    fn notify_vpn_watchers(&self) {
+        let now = self.vpn_statuses();
+        {
+            let mut last = self.last_vpns.lock().unwrap();
+            if last.as_ref() == Some(&now) {
+                return;
+            }
+            *last = Some(now.clone());
+        }
+        for w in self.vpn_watchers.lock().unwrap().iter() {
+            w(&now);
         }
     }
 
@@ -475,6 +601,7 @@ impl NetSystem {
         let now = self.now_ms();
         self.with_core(|c, _| c.cs.tick(now));
         self.notify_default_watchers();
+        self.notify_vpn_watchers();
     }
 
     /// The system default network as consumers see it now.
@@ -523,30 +650,52 @@ impl NetSystem {
 
     fn write_vpn_status(&self) {
         let Some(path) = &self.opts.vpn_status_file else { return };
-        let json = match self.vpn_status(0) {
-            None => "{\"connected\":false}\n".to_string(),
-            Some(s) => {
-                let list = |v: Vec<String>| format!("[{}]", v.iter().map(|x| format!("\"{x}\"")).collect::<Vec<_>>().join(","));
-                format!(
-                    "{{\"connected\":true,\"package\":\"{}\",\"owner_uid\":{},\"net_id\":{},\"interface\":\"{}\",\"session\":{},\"addresses\":{},\"routes\":{},\"dns_servers\":{},\"mtu\":{},\"allow_bypass\":{},\"always_on\":{},\"lockdown\":{}}}\n",
-                    s.package,
-                    s.owner_uid,
-                    s.net_id,
-                    s.interface,
-                    s.session.map(|x| format!("\"{x}\"")).unwrap_or_else(|| "null".into()),
-                    list(s.addresses.iter().map(|a| format!("{}/{}", a.address, a.prefix_length)).collect()),
-                    list(s.routes.iter().map(|r| r.to_string()).collect()),
-                    list(s.dns_servers.iter().map(|d| d.to_string()).collect()),
-                    s.mtu,
-                    s.allow_bypass,
-                    s.always_on,
-                    s.lockdown
-                )
-            }
-        };
+        let json = vpn_status_json(self.vpn_status(0).as_ref());
         let tmp = path.with_extension("tmp");
         if std::fs::write(&tmp, json).is_ok() {
             let _ = std::fs::rename(&tmp, path);
         }
     }
+}
+
+fn json_str(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+/// The status file's content (`NetOptions::vpn_status_file`): one JSON object, a line, `{"connected":false}` when no VPN runs.
+pub fn vpn_status_json(s: Option<&VpnStatus>) -> String {
+    let Some(s) = s else { return "{\"connected\":false}\n".to_string() };
+    let list = |v: Vec<String>| format!("[{}]", v.iter().map(|x| json_str(x)).collect::<Vec<_>>().join(","));
+    format!(
+        "{{\"connected\":true,\"package\":{},\"owner_uid\":{},\"net_id\":{},\"interface\":{},\"session\":{},\"addresses\":{},\"routes\":{},\"dns_servers\":{},\"search_domains\":{},\"mtu\":{},\"allow_bypass\":{},\"bypassable\":{},\"always_on\":{},\"lockdown\":{},\"scope\":{},\"scope_pending\":{},\"start_time_ms\":{}}}\n",
+        json_str(&s.package),
+        s.owner_uid,
+        s.net_id,
+        json_str(&s.interface),
+        s.session.as_deref().map(json_str).unwrap_or_else(|| "null".into()),
+        list(s.addresses.iter().map(|a| format!("{}/{}", a.address, a.prefix_length)).collect()),
+        list(s.routes.iter().map(|r| r.to_string()).collect()),
+        list(s.dns_servers.iter().map(|d| d.to_string()).collect()),
+        list(s.search_domains.clone()),
+        s.mtu,
+        s.allow_bypass,
+        s.bypassable,
+        s.always_on,
+        s.lockdown,
+        json_str(s.scope.as_str()),
+        s.scope_pending,
+        s.start_time_ms
+    )
 }

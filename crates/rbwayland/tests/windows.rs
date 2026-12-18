@@ -255,6 +255,32 @@ fn a_configure_resizes_the_window_and_the_android_display() {
 }
 
 #[test]
+fn a_resized_window_never_stretches_the_old_picture() {
+    let mut e = Env::new(Opts::default());
+    let gb = gbuf(0x53, 1080, 2340, ab24(), Backing::Dmabuf);
+    e.open_window(7, &gb);
+    e.wait_mapped();
+    e.fake.send(Cmd::Configure { top: 0, w: 540, h: 1170, states: vec![] });
+    let v = e.fake.wait_ok("resized", |v| v.top().geometry == Some((0, 0, 540, 1170)));
+    // Android's 1080x2340 picture is cropped to the new window at 1:1 (source and destination agree), never scaled to it
+    let s = v.subs_of(v.top().surface)[0];
+    assert_eq!(s.dst, Some((540, 1170)));
+    assert_eq!(s.src, Some((0.0, 0.0, 540.0, 1170.0)));
+    // a window that GROWS beyond the buffer: the buffer keeps its own size, the rest is the window's background
+    e.fake.send(Cmd::Configure { top: 0, w: 1400, h: 2600, states: vec![] });
+    let v = e.fake.wait_ok("grown", |v| v.top().geometry == Some((0, 0, 1400, 2600)));
+    let s = v.subs_of(v.top().surface)[0];
+    assert_eq!(s.dst, Some((1080, 2340)));
+    assert_eq!(s.src, Some((0.0, 0.0, 1080.0, 2340.0)));
+    // the app drew the new size
+    let gb2 = gbuf(0x54, 1400, 2600, ab24(), Backing::Dmabuf);
+    e.apply(import(2, &gb2, 2));
+    e.commit(vec![layer(2, 1, 7, &gb2, 2, 0.0, 0.0)], None, vec![]);
+    let v = e.fake.wait_ok("1:1", |v| v.subs_of(v.top().surface).first().is_some_and(|s| s.src == Some((0.0, 0.0, 1400.0, 2600.0))));
+    assert_eq!(v.subs_of(v.top().surface)[0].dst, Some((1400, 2600)));
+}
+
+#[test]
 fn a_zero_sized_configure_keeps_the_size() {
     let mut e = Env::new(Opts { auto_configure: Some((0, 0)), ..Opts::default() });
     let gb = gbuf(0x52, 100, 100, ab24(), Backing::Dmabuf);

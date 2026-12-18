@@ -755,6 +755,19 @@ fn background_start_of_an_idle_app_is_refused() {
 }
 
 #[test]
+fn a_system_bind_start_skips_the_background_check() {
+    // the job scheduler's stand-in start (bindServiceAsUser of an app in the background): not refused with "app is in background"
+    let mut w = World::new();
+    let app = w.app("b.sys", 10730);
+    let intent = w.add_service(&app, "b.sys.Svc", |_| {});
+    let caller = top_caller(&mut w, "b.caller3", 10731);
+    let mut req = StartServiceRequest::new(Some(caller.proc), intent.clone(), 10731, caller.pid, "b.caller3");
+    req.system_bind = true;
+    let o = w.pm.start_service(w.t, req).unwrap();
+    assert!(matches!(o, StartServiceOutcome::Started(_)), "{:?}", o);
+}
+
+#[test]
 fn exemptions_let_background_starts_through() {
     for how in 0..4 {
         let mut w = World::new();
@@ -948,6 +961,25 @@ fn isolated_services_run_in_their_own_isolated_process() {
     w.settle_services(START_STICKY);
     w.advance(1);
     assert!(has(&w.log, |e| matches!(e, Effect::KillProcess(k) if k.description == "isolated not needed")));
+}
+
+#[test]
+fn isolated_services_of_the_webview_package_come_from_the_webview_zygote() {
+    // `ActiveServices.bringUpServiceLocked`: `WebViewZygote.isMultiprocessEnabled() && serviceInfo.packageName == WebViewZygote.getPackageName()`
+    let mut w = World::new();
+    let app = w.app("wv.pkg", 10910);
+    let i0 = w.add_service(&app, "wv.pkg.Sandboxed0", |s| s.flags |= SERVICE_FLAG_ISOLATED_PROCESS);
+    let i1 = w.add_service(&app, "wv.pkg.Sandboxed1", |s| s.flags |= SERVICE_FLAG_ISOLATED_PROCESS);
+    w.db.lock().unwrap().bg_exempt.insert(10910);
+    let caller = top_caller(&mut w, "wv.client", 10911);
+    w.start_service_ok(Some(caller.proc), &i0, 10911, caller.pid);
+    let first = start_requests(&w.log).pop().unwrap();
+    assert_eq!(first.zygote, ZygoteKind::Regular, "no WebView zygote yet: the regular zygote forks it");
+    w.pm.set_webview_zygote_package(Some("wv.pkg".into()));
+    w.start_service_ok(Some(caller.proc), &i1, 10911, caller.pid);
+    let req = start_requests(&w.log).pop().unwrap();
+    assert_eq!(req.zygote, ZygoteKind::Webview);
+    assert!(req.isolated && req.uid >= 99_000 && req.proc != first.proc);
 }
 
 #[test]

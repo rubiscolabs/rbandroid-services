@@ -99,6 +99,8 @@ pub struct AppInfo {
     pub profileable: bool,
     /// Hidden-API enforcement policy (`ApplicationInfo.getHiddenApiEnforcementPolicy`), 0..=3.
     pub hidden_api_policy: i32,
+    /// `Zygote.DISABLE_TEST_API_ENFORCEMENT_POLICY`: an instrumentation started without `--no-test-api-access` may call @TestApi / @SystemApi methods.
+    pub disable_test_api_checks: bool,
     /// Packages sharing this uid (sharedUserId); empty if none.
     pub shared_user_packages: Vec<String>,
     /// Adapter key for the full `ApplicationInfo` parcelable.
@@ -122,6 +124,7 @@ impl AppInfo {
             profileable_by_shell: false,
             profileable: false,
             hidden_api_policy: 2,
+            disable_test_api_checks: false,
             shared_user_packages: Vec::new(),
             handle: 0,
         }

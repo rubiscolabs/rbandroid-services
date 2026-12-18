@@ -8,7 +8,7 @@
 //!   (`|d, h, v| wm.lock().set_ime_insets(d, h, v)` followed by the WM's own effect flush);
 //!   [`focus_from_rbwm`] converts the answer of `WindowManager::has_input_method_client_focus` for a [`WmEnv`].
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 
 use rbime::{DisplayId, ImeClientFocus, WindowToken};
 use rbwm::{ImeBridge, ImeClientFocusResult, WindowId};
@@ -46,5 +46,43 @@ pub struct FnWmBridge<F: Fn(DisplayId, i32, bool) + Send + Sync>(pub F);
 impl<F: Fn(DisplayId, i32, bool) + Send + Sync> WmBridge for FnWmBridge<F> {
     fn set_ime_insets(&self, display: DisplayId, height: i32, visible: bool) {
         (self.0)(display, height, visible)
+    }
+}
+
+/// The window service is installed before the input method service exists: this `ImeBridge` is handed to the window service
+/// first (`SharedImeBridge`) and told which [`ImeSvc`] it forwards to once that exists ([`LateImeBridge::attach`]). Calls made
+/// before that are dropped, as they were with no bridge.
+#[derive(Default)]
+pub struct LateImeBridge {
+    svc: OnceLock<Weak<ImeSvc>>,
+}
+
+impl LateImeBridge {
+    pub fn new() -> LateImeBridge {
+        LateImeBridge::default()
+    }
+
+    pub fn attach(&self, svc: &Arc<ImeSvc>) {
+        let _ = self.svc.set(Arc::downgrade(svc));
+    }
+
+    fn svc(&self) -> Option<Arc<ImeSvc>> {
+        self.svc.get().and_then(Weak::upgrade)
+    }
+}
+
+impl ImeBridge for LateImeBridge {
+    fn ime_requested_changed(&mut self, window: Option<WindowId>, visible: bool, tracker: Option<u64>) -> bool {
+        self.svc().is_some_and(|s| s.ime_requested_changed(window.map(|w| WindowToken(w.0)), visible, tracker))
+    }
+    fn window_focus_lost(&mut self, window: WindowId) {
+        if let Some(s) = self.svc() {
+            s.window_focus_lost(WindowToken(window.0));
+        }
+    }
+    fn window_removed(&mut self, window: WindowId) {
+        if let Some(s) = self.svc() {
+            s.window_removed(WindowToken(window.0));
+        }
     }
 }

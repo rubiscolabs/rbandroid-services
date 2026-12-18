@@ -28,20 +28,43 @@ pub struct Opts {
     pub rbinstalld: Option<PathBuf>,
     pub rbpm_install: Option<PathBuf>,
     pub rbtest: Option<PathBuf>,
+    /// `--audio null|pulse|wav:DIR` + `--rbaudio-hal PATH` + `--audio-config DIR` (guest paths): audioserver and our audio HAL (`audio.rs`).
+    pub audio: Option<String>,
+    /// `--hwservicemanager`: the image's own `/system/bin/hwservicemanager` on `/dev/hwbinder` (HIDL service lookups: libcodec2_client aborts when there is none).
+    pub hwsm: bool,
+    /// `--rbhwcodec PATH`: the Codec2 hardware decoder service (hwdec/, docs/HWDEC.md), installed into the media.swcodec APEX and started when the
+    /// guest has /dev/video-decoder (rbnative --v4l2-dec).
+    pub rbhwcodec: Option<PathBuf>,
+    pub rbaudio_hal: Option<PathBuf>,
+    /// `--camera-shim FILE` (guest path of librbcamera_shim.so): cameraserver and the camera provider HAL fed by the host's camera daemon (`camera.rs`).
+    pub camera_shim: Option<PathBuf>,
+    pub audio_config: Option<PathBuf>,
+    /// `--grant PKG:PERMISSION` (stage 9): `pm grant` before the apps are launched (runtime permissions the harness needs, e.g. RECORD_AUDIO).
+    pub grants: Vec<String>,
     /// Extra `rbserver` arguments (`--bg-allow PKG`, ...).
     pub rbserver_args: Vec<String>,
+    /// `--rbserver-env K=V`: extra environment of rbserver (the VPN test: `RB_VPN_HOST=routes`, `RB_NET_STATE=...`).
+    pub rbserver_env: Vec<(String, String)>,
+    /// `--vpn-conf FILE` (guest path): the WireGuard tunnel config stage 10 gives the WireGuard app (docs/svc/net.md "Verification").
+    pub vpn_conf: Option<PathBuf>,
     /// Record the binder conversation of rbserver with `rbtrace` (guest paths: the tool, the output file).
     pub rbtrace: Option<PathBuf>,
     pub record: Option<PathBuf>,
     /// Stage 7: packages to launch (empty = the default list) and the seconds to give each.
     pub apps: Vec<String>,
     pub stage7_secs: u64,
+    /// `--app-script PKG=STEP;STEP...`: what a user does in that app after it launched (stage 8): `tap:X,Y` `swipe:X1,Y1,X2,Y2` `key:CODE` `text:STR` `wait:SECS` `shot:NAME`.
+    pub app_scripts: Vec<String>,
     /// `--boot-broadcasts 0|1`: LOCKED_BOOT_COMPLETED / BOOT_COMPLETED for rbserver (default: off for stages 5-6, on for 7 and 8: docs/SYSTEM.md F53).
     pub boot_broadcasts: Option<bool>,
     /// Stage 8: APKs (guest paths) installed through the package installer and driven by `stage8.rs` (the suite app and its peer).
     pub install_apks: Vec<PathBuf>,
     /// Stage 8: third-party APKs installed the same way, then launched like stage 7 launches `--app PKG` (report only).
     pub ext_apks: Vec<PathBuf>,
+    /// `--ext-bundle PATH`: a split-APK bundle (directory, .apkm/.xapk/.apks) installed by stage 9 like an `--ext-apk` (`rbpm-install install-bundle`).
+    pub ext_bundles: Vec<PathBuf>,
+    /// `--install-arg A`: extra options of `rbpm-install` for stage 9's installs (`--abi x86_64`, `--all-splits`).
+    pub install_args: Vec<String>,
     /// Stage 7/8: extra arguments of every `rbtest am launch PKG` (`--es K V`, `--ez K true`: intent extras, e.g. Flutter's `enable-software-rendering`).
     pub launch_extra: Vec<String>,
     /// Graphics policy (`--gfx software|native`, default software: the VM has no GPU; see `gfx.rs`).
@@ -53,6 +76,12 @@ pub struct Opts {
     /// Stage 8 oracle mode (`--oracle`, docs/ORACLE.md): after the installs run only the suite app's `steps=oracle` probes and print every
     /// `RESULT oracle.*` line as `ORACLE RESULT ...` (and to `/out/oracle.txt`); `--oracle-secs N` bounds the wait (default 900).
     pub oracle: bool,
+    /// `--autofill` (stage 8): after the installs run only the autofill checks (docs/core/autofill.md section 10).
+    pub autofill: bool,
+    /// `--desk` (stage 8): after the installs run only the desktop-bridge checks (clipboard, open with / share, media sessions, files; docs/core/desktop-bridges.md).
+    pub desk: bool,
+    /// `--rbdesk-probe PATH`: the D-Bus probe the desk checks run (`rbdesk-probe`).
+    pub rbdesk_probe: Option<PathBuf>,
     pub oracle_secs: u64,
     /// `--oracle-no-probes`: only the CTS plan (`/rbs/cts-plan.txt`).
     pub oracle_no_probes: bool,
@@ -142,6 +171,10 @@ pub fn run(o: &Opts) -> i32 {
         banner("STAGE 8: real third-party APKs through the package manager, zygote and the window stack");
         rc = crate::stage8::stage8(o, &env, &reaper);
     }
+    if o.stage == 10 && rc == 0 {
+        banner("STAGE 10: an Android VPN app (WireGuard) end to end: the app's tun, the apps' traffic, the whole system's");
+        rc = crate::stage10::stage10(o, &env, &reaper);
+    }
     if o.stage == 9 && rc == 0 {
         banner("STAGE 9: show (interactive: real services, installed + launched apps, runs until killed)");
         rc = crate::stage8::stage9(o, &env, &reaper);
@@ -168,7 +201,7 @@ fn stage1_checks(env: &AndroidEnv) -> i32 {
             bad += 1;
         }
     };
-    let (_, o) = show(env, "path view (/proc/self/maps, fd links must be root-relative)", &["/system/bin/sh", "-c", "exec 7>/sys/kernel/tracing/trace_marker; readlink /proc/self/fd/7; grep -m3 -E 'libc.so|toybox' /proc/self/maps | cut -c1-140"]);
+    let (_, o) = show(env, "path view (/proc/self/maps, fd links must be root-relative)", &["/system/bin/sh", "-c", "exec 7>/dev/null; readlink /proc/self/fd/7; grep -m3 -E 'libc.so|toybox' /proc/self/maps | cut -c1-140"]);
     check(o.contains(" /system/bin/toybox") && !o.contains("/aroot"), "maps paths are relative to the Android root");
     let (_, o) = show(env, "toybox id", &["/system/bin/toybox", "id"]);
     check(o.contains("uid=0(root)"), "toybox runs (bionic linker + /system)");
@@ -308,6 +341,11 @@ fn binder_path(env: &AndroidEnv) -> String {
     env.host("/dev/binderfs/binder").to_string_lossy().into_owned()
 }
 
+/// Hardware video decode is on: `--rbhwcodec` and the guest has /dev/video-decoder (rbnative --v4l2-dec). There is no off switch: no software video decode is wanted.
+fn hwcodec_enabled(o: &Opts) -> bool {
+    o.rbhwcodec.is_some() && std::path::Path::new("/dev/video-decoder").exists()
+}
+
 /// Start rbservicemanager (context manager of /dev/binder) and rbserver (registers the roster), outside the chroot.
 fn stage3(o: &Opts, env: &AndroidEnv, reaper: &Arc<Reaper>) -> i32 {
     let dev = binder_path(env);
@@ -317,6 +355,41 @@ fn stage3(o: &Opts, env: &AndroidEnv, reaper: &Arc<Reaper>) -> i32 {
     };
     let mut sp = Spec::new("rbsm", &[sm.to_str().unwrap(), "--device", &dev, "--quiet-add"]);
     sp.env.insert("RUST_BACKTRACE".into(), "1".into());
+    let mut extra_vintf: Vec<String> = vec![];
+    if let (Some(_), Some(cfg)) = (&o.audio, &o.audio_config) {
+        // the service manager must say the audio HAL's AIDL instances are declared (rbgralloc-sm reads the fragment; a plain rbsm ignores the variable)
+        extra_vintf.push(cfg.join("vintf_manifest_rbaudio.xml").to_string_lossy().into_owned());
+    }
+    if o.camera_shim.is_some() {
+        // cameraserver only uses DECLARED provider instances (camera.rs)
+        extra_vintf.extend(crate::camera::write_vintf());
+    }
+    if hwcodec_enabled(o) {
+        // hardware video decode (docs/HWDEC.md): the Codec2 clients take the AIDL HAL (media.c2.hal.selection=aidl), so BOTH Codec2 stores must be
+        // declared AIDL instances: the platform's `software` (media.swcodec registers it only when it is declared) and our `default`
+        let f = "/tmp/rb-media-c2-vintf.xml";
+        let xml = "<manifest version=\"1.0\" type=\"device\">\n  <hal format=\"aidl\">\n    <name>android.hardware.media.c2</name>\n    <version>1</version>\n    <fqname>IComponentStore/default</fqname>\n    <fqname>IComponentStore/software</fqname>\n  </hal>\n</manifest>\n";
+        if std::fs::write(f, xml).is_ok() {
+            extra_vintf.push(f.into());
+        }
+    }
+    // KeyMint, shared secret and secure clock of the image's software KeyMint HAL (`boot.rs`, "Android Keystore"): keystore2 only uses DECLARED instances.
+    // `IRemotelyProvisionedComponent` is left out ON PURPOSE: declared, keystore2 gets attestation keys from rkpd (Google's key provisioning, which needs
+    // Google's servers), fails with NAME_NOT_FOUND and the key generation with an attestation challenge throws; undeclared, it signs the attestation
+    // with the software KeyMint's own test key like a device without remote provisioning.
+    if std::env::var("RB_NO_KEYSTORE").is_err()
+        && env.host("/vendor/bin/hw/android.hardware.security.keymint-service").exists()
+        && env.host("/system/bin/keystore2").exists()
+    {
+        let f = "/tmp/rb-keymint-vintf.xml";
+        let xml = "<manifest version=\"1.0\" type=\"device\">\n  <hal format=\"aidl\">\n    <name>android.hardware.security.keymint</name>\n    <version>4</version>\n    <fqname>IKeyMintDevice/default</fqname>\n  </hal>\n  <hal format=\"aidl\">\n    <name>android.hardware.security.sharedsecret</name>\n    <fqname>ISharedSecret/default</fqname>\n  </hal>\n  <hal format=\"aidl\">\n    <name>android.hardware.security.secureclock</name>\n    <fqname>ISecureClock/default</fqname>\n  </hal>\n</manifest>\n";
+        if std::fs::write(f, xml).is_ok() {
+            extra_vintf.push(f.into());
+        }
+    }
+    if !extra_vintf.is_empty() {
+        sp.env.insert("RBGRALLOC_EXTRA_VINTF".into(), extra_vintf.join(":"));
+    }
     // rbnative --gpu: the service manager (rbgralloc-sm) starts the graphics allocator, which needs the host's `video` group for
     // /dev/dma_heap/system: keep our supplementary groups (see Spec::keep_groups)
     sp.keep_groups = std::env::var_os("RB_GPU").is_some();
@@ -337,6 +410,13 @@ fn stage3(o: &Opts, env: &AndroidEnv, reaper: &Arc<Reaper>) -> i32 {
         // (stage 6 stops exactly there, docs/SYSTEM.md "Where stage 6 stops") instead of freezing its UI thread.
         let _ = env.props.init_set("hwservicemanager.ready", "true");
     }
+    // hardware video decode: the clients pick the Codec2 HAL (HIDL or AIDL) by this property, and our store is an AIDL one (no HIDL code generator here)
+    let hwcodec_on = hwcodec_enabled(o);
+    if hwcodec_on {
+        let _ = env.props.init_set("media.c2.hal.selection", "aidl");
+        // the AIDL Codec2 buffer pools use FMQ, whose shared memory is libcutils' ashmem: memfd-backed here (there is no /dev/ashmem)
+        let _ = env.props.init_set("sys.use_memfd", "true");
+    }
     let real = o.stage >= 5;
     let srv_pid = if real {
         // installd: root, inside the Android root (it creates app data and runs dex2oat from /apex)
@@ -347,9 +427,223 @@ fn stage3(o: &Opts, env: &AndroidEnv, reaper: &Arc<Reaper>) -> i32 {
         ip.env = env.env.clone();
         ip.env.insert("RUST_BACKTRACE".into(), "1".into());
         svc::spawn(&ip).expect("spawn rbinstalld");
+        if o.hwsm {
+            // frameworks/hardware/interfaces/.../hwservicemanager.rc: user system, group system readproc, capabilities DAC_OVERRIDE SETUID SETGID.
+            // Any app that lists media codecs (games, video: Roblox, ExoPlayer) reaches `Codec2Client::GetServiceNames`, which CHECK-aborts the
+            // process without a HIDL service manager. It serves no HAL here (the VINTF of the image is not ours): every lookup is empty.
+            let mut hs = Spec::new("hwservicemanager", &["/system/bin/hwservicemanager"]);
+            hs.chroot = Some(env.cfg.root.clone());
+            hs.root = env.cfg.root.clone();
+            hs.env = env.env.clone();
+            hs.uid = SYSTEM_UID;
+            hs.gid = SYSTEM_GID;
+            hs.groups = vec![SYSTEM_GID, 3009];
+            hs.caps = (1 << 1) | (1 << 6) | (1 << 7);
+            match svc::spawn(&hs) {
+                Ok(p) => eprintln!("rbinit: hwservicemanager pid {p}"),
+                Err(e) => eprintln!("rbinit: cannot start hwservicemanager: {e}"),
+            }
+            // `media.swcodec` (frameworks/av/services/mediacodec / the com.android.media.swcodec APEX): the software Codec2 store, user mediacodec,
+            // groups camera drmrpc. The framework manifest DECLARES `IComponentStore/software`, so a client that asks for it waits for it to
+            // register (libhidl "Waited one second for ... IComponentStore/software" every second, forever): without this process the codec
+            // path of a game spins in a thread; with it `MediaCodecList` answers with the real software codecs.
+            if std::path::Path::new(&env.cfg.root).join("apex/com.android.media.swcodec/bin/mediaswcodec").exists() && std::env::var("RB_NO_SWCODEC").is_err() {
+                let mut ms = Spec::new("mediaswcodec", &["/apex/com.android.media.swcodec/bin/mediaswcodec"]);
+                ms.chroot = Some(env.cfg.root.clone());
+                ms.root = env.cfg.root.clone();
+                ms.env = env.env.clone();
+                if hwcodec_on && env.cfg.ashmem_shim.is_some() {
+                // AIDL Codec2 (media.c2.hal.selection=aidl): the buffer pools use FMQ over ashmem; without the memfd shim this process cannot create it and every
+                // pool-backed component fails with "failed to fetch a linear block" (the AAC audio decoder: YouTube's "Playback error")
+                ms.env.insert("LD_PRELOAD".into(), "/system/lib64/libashmem_memfd.so".into());
+                }
+                ms.uid = 1046;
+                ms.gid = 1046;
+                ms.groups = vec![1006, 1031];
+                match svc::spawn(&ms) {
+                    Ok(p) => eprintln!("rbinit: mediaswcodec pid {p}"),
+                    Err(e) => eprintln!("rbinit: cannot start mediaswcodec: {e}"),
+                }
+            }
+            // rbhwcodec: the Codec2 hardware (V4L2 / Venus) decoder store. It lives in the media.swcodec APEX so that it gets that APEX's linker namespace
+            // (libcodec2, libcodec2_aidl, libcodec2_soft_common...), like mediaswcodec next to it.
+            if hwcodec_on {
+                let apex = env.cfg.root.join("apex/com.android.media.swcodec");
+                let bin_dir = apex.join("bin");
+                let target = bin_dir.join("rbhwcodec");
+                let _ = crate::sys::mount("none", env.cfg.root.join("apex"), None, (libc::MS_REMOUNT | libc::MS_BIND) as u64, None);
+                let copied = std::fs::copy(o.rbhwcodec.as_ref().unwrap(), &target);
+                if let Err(e) = &copied {
+                    eprintln!("rbinit: rbhwcodec copy to {}: {e}", target.display());
+                }
+                let ok = copied.is_ok();
+                if ok {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
+                }
+                let _ = crate::sys::mount("none", env.cfg.root.join("apex"), None, (libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY) as u64, None);
+                // the codec list: MediaCodecList only lists the Codec2 components the media_codecs XML names (Codec2InfoBuilder: "not found in xml")
+                let vendor = env.cfg.root.join("vendor");
+                let _ = crate::sys::mount("none", &vendor, None, (libc::MS_REMOUNT | libc::MS_BIND) as u64, None);
+                let xml_dir = vendor.join("etc");
+                let xml_ok = std::fs::write(xml_dir.join("media_codecs_rubisco_v4l2.xml"), include_str!("../../../hwdec/etc/media_codecs_rubisco_v4l2.xml")).is_ok()
+                    && match std::fs::read_to_string(xml_dir.join("media_codecs.xml")) {
+                        Ok(t) if t.contains("media_codecs_rubisco_v4l2.xml") => true,
+                        Ok(t) => match t.rfind("</MediaCodecs>") {
+                            Some(i) => {
+                                let mut n = t.clone();
+                                n.insert_str(i, "    <Include href=\"media_codecs_rubisco_v4l2.xml\" />\n");
+                                std::fs::write(xml_dir.join("media_codecs.xml"), n).is_ok()
+                            }
+                            None => false,
+                        },
+                        Err(_) => false,
+                    };
+                if !xml_ok {
+                    eprintln!("rbinit: rbhwcodec: cannot add the codec to media_codecs.xml");
+                }
+                let _ = crate::sys::mount("none", &vendor, None, (libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY) as u64, None);
+                if ok {
+                    let mut hc = Spec::new("rbhwcodec", &["/apex/com.android.media.swcodec/bin/rbhwcodec"]);
+                    hc.chroot = Some(env.cfg.root.clone());
+                    hc.root = env.cfg.root.clone();
+                    hc.env = env.env.clone();
+                    if hwcodec_on && env.cfg.ashmem_shim.is_some() {
+                    // AIDL Codec2 (media.c2.hal.selection=aidl): the buffer pools use FMQ over ashmem; without the memfd shim this process cannot create it and every
+                    // pool-backed component fails with "failed to fetch a linear block" (the AAC audio decoder: YouTube's "Playback error")
+                    hc.env.insert("LD_PRELOAD".into(), "/system/lib64/libashmem_memfd.so".into());
+                    }
+                    hc.env.insert("RB_V4L2_DEC_NODE".into(), "/dev/video-decoder".into());
+                    for k in ["RB_V4L2_COPY"] {
+                        if let Ok(v) = std::env::var(k) {
+                            hc.env.insert(k.into(), v);
+                        }
+                    }
+                    hc.uid = 1046;
+                    hc.gid = 1046;
+                    hc.groups = vec![1006, 1031];
+                    match svc::spawn(&hc) {
+                        Ok(p) => eprintln!("rbinit: rbhwcodec pid {p}"),
+                        Err(e) => eprintln!("rbinit: cannot start rbhwcodec: {e}"),
+                    }
+                } else {
+                    eprintln!("rbinit: cannot install rbhwcodec into the media.swcodec apex");
+                }
+            }
+            // `mediametrics` (system/etc/init/mediametrics.rc: user media, group media): `media.metrics`. MediaCodec / MediaPlayer / AudioTrack / AudioFlinger look it up
+            // with waitForService and, when it is not there, BLOCK THE CALLING THREAD 5 s per lookup ("Waiting for service 'media.metrics'" ... "didn't start"):
+            // audioserver's start took 2 x 5 s and every video's first frame 2 x 5 s on the OnePlus 6T.
+            if std::path::Path::new(&env.cfg.root).join("system/bin/mediametrics").exists() && std::env::var("RB_NO_MEDIAMETRICS").is_err() {
+                let mut mm = Spec::new("mediametrics", &["/system/bin/mediametrics"]);
+                mm.chroot = Some(env.cfg.root.clone());
+                mm.root = env.cfg.root.clone();
+                mm.env = env.env.clone();
+                mm.uid = 1013;
+                mm.gid = 1013;
+                match svc::spawn(&mm) {
+                    Ok(p) => eprintln!("rbinit: mediametrics pid {p}"),
+                    Err(e) => eprintln!("rbinit: cannot start mediametrics: {e}"),
+                }
+            }
+            // `media` (frameworks/av/media/mediaserver, system/etc/init/mediaserver.rc: user media, groups audio camera inet net_bt net_bt_admin
+            // net_bw_acct drmrpc mediadrm): hosts `media.player`, `media.resource_manager` and `media.resource_observer`. Every MediaCodec / MediaPlayer
+            // an app creates looks `media.resource_manager` up and, without it, waits a SECOND per lookup ("Waited one second for
+            // media.resource_manager"): dozens of threads of an app like Discord blocked, 2 s frames when the UI thread is one of them.
+            if std::path::Path::new(&env.cfg.root).join("system/bin/mediaserver").exists() && std::env::var("RB_NO_MEDIASERVER").is_err() {
+                let mut ms = Spec::new("mediaserver", &["/system/bin/mediaserver"]);
+                ms.chroot = Some(env.cfg.root.clone());
+                ms.root = env.cfg.root.clone();
+                ms.env = env.env.clone();
+                if hwcodec_on && env.cfg.ashmem_shim.is_some() {
+                // AIDL Codec2 (media.c2.hal.selection=aidl): the buffer pools use FMQ over ashmem; without the memfd shim this process cannot create it and every
+                // pool-backed component fails with "failed to fetch a linear block" (the AAC audio decoder: YouTube's "Playback error")
+                ms.env.insert("LD_PRELOAD".into(), "/system/lib64/libashmem_memfd.so".into());
+                }
+                ms.uid = 1013;
+                ms.gid = 1013;
+                ms.groups = vec![1005, 1006, 3003, 3002, 3001, 3006, 1026, 1031];
+                match svc::spawn(&ms) {
+                    Ok(p) => eprintln!("rbinit: mediaserver pid {p}"),
+                    Err(e) => eprintln!("rbinit: cannot start mediaserver: {e}"),
+                }
+            }
+            // `mediaextractor` (system/etc/init/mediaextractor.rc: user mediaex, groups drmrpc mediadrm): the sandboxed demuxer `MediaExtractor` /
+            // `MediaPlayer` / `MediaMetadataRetriever` clients use (`media.extractor`); without it an app that demuxes through the framework (not ExoPlayer's
+            // own extractors) cannot open any file.
+            if std::path::Path::new(&env.cfg.root).join("system/bin/mediaextractor").exists() && std::env::var("RB_NO_MEDIAEXTRACTOR").is_err() {
+                let mut me = Spec::new("mediaextractor", &["/system/bin/mediaextractor"]);
+                me.chroot = Some(env.cfg.root.clone());
+                me.root = env.cfg.root.clone();
+                me.env = env.env.clone();
+                me.uid = 1040;
+                me.gid = 1040;
+                me.groups = vec![1026, 1031];
+                match svc::spawn(&me) {
+                    Ok(p) => eprintln!("rbinit: mediaextractor pid {p}"),
+                    Err(e) => eprintln!("rbinit: cannot start mediaextractor: {e}"),
+                }
+            }
+        }
+        // Android Keystore (system/etc/init/keystore2.rc + vendor/etc/init/android.hardware.security.keymint-service.rc): `keystore2` (user keystore 1017,
+        // groups keystore readproc log, working directory /data/misc/keystore: its database) on top of the SOFTWARE KeyMint reference HAL of the image
+        // (`IKeyMintDevice/default`, `IRemotelyProvisionedComponent/default`, `ISharedSecret/default`, `ISecureClock/default`: user nobody). Without them
+        // `android.system.keystore2.IKeystoreService/default` does not exist and every app that creates an AndroidKeyStore key fails (Claude's "device
+        // signing key's make call failed"). The keys live in software: no TEE, no attestation chain a server would trust (an attestation request gets
+        // a certificate chain of the software KeyMint's test key). The service manager declares the KeyMint instances (`stage3`: the image's fragments:
+        // keystore2 only looks at declared ones). Needs hwservicemanager (keystore2 lists the HIDL keymaster shared-secret participants at start-up
+        // through it and ABORTS on a transport error), so it starts after it.
+        if o.hwsm
+            && std::path::Path::new(&env.cfg.root).join("vendor/bin/hw/android.hardware.security.keymint-service").exists()
+            && std::path::Path::new(&env.cfg.root).join("system/bin/keystore2").exists()
+            && std::env::var("RB_NO_KEYSTORE").is_err()
+        {
+            // keystore2 waits for `hwservicemanager.ready` (init sets it once hwservicemanager serves; from stage 6 on it is set above)
+            let _ = env.props.init_set("hwservicemanager.ready", "true");
+            // the image's product build.prop says `remote_provisioning.*.rkp_only=1`: every attestation key would have to come from rkpd (Google's key
+            // provisioning service): a key generation with an attestation challenge fails. Without it keystore2 falls back to the KeyMint's own key.
+            let _ = env.props.init_set("remote_provisioning.tee.rkp_only", "0");
+            let _ = env.props.init_set("remote_provisioning.strongbox.rkp_only", "0");
+            let db = env.host("/data/misc/keystore");
+            match crate::sys::mkdir_own(&db, 0o700, 1017, 1017) {
+                Ok(()) => {
+                    let mut km = Spec::new("keymint", &["/vendor/bin/hw/android.hardware.security.keymint-service"]);
+                    km.chroot = Some(env.cfg.root.clone());
+                    km.root = env.cfg.root.clone();
+                    km.env = env.env.clone();
+                    km.uid = 9999;
+                    km.gid = 9999;
+                    match svc::spawn(&km) {
+                        Ok(p) => eprintln!("rbinit: keymint pid {p}"),
+                        Err(e) => eprintln!("rbinit: cannot start keymint: {e}"),
+                    }
+                    // hwservicemanager and the KeyMint HAL are registering: keystore2 asks both at start-up
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    let mut ks = Spec::new("keystore2", &["/system/bin/keystore2", "/data/misc/keystore"]);
+                    ks.chroot = Some(env.cfg.root.clone());
+                    ks.root = env.cfg.root.clone();
+                    ks.env = env.env.clone();
+                    ks.uid = 1017;
+                    ks.gid = 1017;
+                    ks.groups = vec![1017, 3009, 1007];
+                    match svc::spawn(&ks) {
+                        Ok(p) => eprintln!("rbinit: keystore2 pid {p}"),
+                        Err(e) => eprintln!("rbinit: cannot start keystore2: {e}"),
+                    }
+                }
+                Err(e) => eprintln!("rbinit: keystore: cannot prepare {}: {e}", db.display()),
+            }
+        }
+        if let (Some(backend), Some(hal), Some(cfg)) = (&o.audio, &o.rbaudio_hal, &o.audio_config) {
+            crate::audio::start(env, &crate::audio::Audio { hal: hal.clone(), config_dir: cfg.clone(), backend: backend.clone() }, &dev);
+        }
         // system_server: uid 1000, the capabilities zygote gives it, inside the Android root (every path it hands to apps is an Android path)
         let mut a: Vec<String> = vec![srv.to_str().unwrap().into(), "--device".into(), "/dev/binder".into(), "--data".into(), "/data".into(), "--root".into(), "/".into()];
         a.extend(o.rbserver_args.iter().cloned());
+        if o.stage == 8 || o.stage == 9 {
+            // the test hook of the picture-in-picture window (`rbserver::pipctl`): the driver appends `pip expand|close|action N|...` lines
+            a.push("--pip-ctl".into());
+            a.push("/data/local/tmp/rbpip.ctl".into());
+        }
         if let (Some(tr), Some(out)) = (&o.rbtrace, &o.record) {
             let mut w = vec![tr.to_str().unwrap().to_string(), "record".into(), "-o".into(), out.to_str().unwrap().into(), "--".into()];
             w.extend(a);
@@ -361,6 +655,10 @@ fn stage3(o: &Opts, env: &AndroidEnv, reaper: &Arc<Reaper>) -> i32 {
         sp.root = env.cfg.root.clone();
         sp.env = env.env.clone();
         sp.env.insert("RUST_BACKTRACE".into(), "1".into());
+        if o.camera_shim.is_some() {
+            // rbserver advertises the android.hardware.camera* features only when the host-backed camera stack runs (camera.rs)
+            sp.env.insert("RB_CAMERA".into(), "1".into());
+        }
         for (k, v) in o.gfx.rbserver_env() {
             sp.env.insert(k, v);
         }
@@ -371,10 +669,23 @@ fn stage3(o: &Opts, env: &AndroidEnv, reaper: &Arc<Reaper>) -> i32 {
             let _ = sys::chmod(&d, 0o777);
             sp.env.insert("RB_SF_DUMP".into(), "/data/local/tmp/rbsfdump".into());
         }
-        for k in ["RB_SHELL_CONFIRM", "RB_SHELL_CONFIRM_MS", "RB_SF_STATS", "RB_WL_TRACE", "RB_WLSTATS", "RBWAYLAND_DEBUG"] {
+        // (the last two lines: the phone's shell bridge, docs/INTEGRATION.md 3.3 / 4: app id prefix without the bridge, and the bridge's own settings)
+        for k in ["RB_SHELL_CONFIRM", "RB_SHELL_CONFIRM_MS", "RB_SF_STATS", "RB_SF_TRACE_TREE", "RB_WM_CLOSING_HOLD", "RB_WM_TRACE", "RB_WL_TRACE", "RB_WLSTATS", "RBWAYLAND_DEBUG", "RB_WL_DECORATION", "RB_WL_THEME", "RB_WL_FONT",
+            "RB_APP_ID_PREFIX", "RB_SHELL", "RB_SHELL_BUS", "RB_SHELL_INPUT_SOCKET", "RB_SHELL_APPS_DIR", "RB_SHELL_ICONS_DIR", "RB_SHELL_HOST_ICONS_DIR",
+            "RB_SHELL_APP_ID_PREFIX", "RB_DEVICE_HOST", "RB_DEVICE_SCREEN", "RB_DEVICE_BUS", "DBUS_SESSION_BUS_ADDRESS",
+            // the hardware bridges (docs/core/{sensors,haptics,audio}.md)
+            "RB_SENSORS", "RB_SENSOR_INJECT", "RB_SENSOR_BUS", "RB_SENSOR_IIO_ROOT", "RB_SENSOR_CMD_ACCEL", "RB_SENSOR_CMD_GYRO", "RB_SENSOR_CMD_MAG", "RB_HAPTICS", "RB_HAPTICS_DEVICE", "RB_HAPTICS_BUS", "RB_AUDIO_HOST", "RB_AUDIO_LOG", "PULSE_SERVER"] {
             if let Some(v) = std::env::var_os(k) {
                 sp.env.insert(k.into(), v.to_string_lossy().into_owned());
             }
+        }
+        if o.desk {
+            for (k, v) in crate::stage8::desk_env() {
+                sp.env.insert(k, v);
+            }
+        }
+        for (k, v) in &o.rbserver_env {
+            sp.env.insert(k.clone(), v.clone());
         }
         if let Some(nc) = crate::net::conf() {
             for (k, v) in crate::net::rbserver_env(nc) {
@@ -422,7 +733,7 @@ fn stage3(o: &Opts, env: &AndroidEnv, reaper: &Arc<Reaper>) -> i32 {
     let cm = ps.context_manager();
     let start = Instant::now();
     let mut n = 0;
-    while start.elapsed() < Duration::from_secs(if real { 240 } else { 15 }) {
+    while start.elapsed() < Duration::from_secs(if real { 900 } else { 15 }) {
         if let Ok(l) = rbserver::sm::list_services(&cm, 0b1111) {
             n = l.len();
             if l.iter().any(|x| x == "activity") && (!real || svc::captured("rbserver").iter().any(|l| l.contains("SYSTEM READY"))) {
@@ -438,6 +749,15 @@ fn stage3(o: &Opts, env: &AndroidEnv, reaper: &Arc<Reaper>) -> i32 {
     if real && !svc::captured("rbserver").iter().any(|l| l.contains("SYSTEM READY")) {
         eprintln!("rbinit: rbserver did not reach SYSTEM READY");
         return 1;
+    }
+    // the camera stack goes up AFTER rbserver: rbserver's own `media.camera` (a device without cameras, camface.rs) is replaced by the real
+    // cameraserver's registration (a later addService of the same name wins), not the other way round
+    if let Some(shim) = &o.camera_shim {
+        if crate::camera::present(env) {
+            crate::camera::start(env, &crate::camera::Camera { shim: shim.clone() });
+        } else {
+            eprintln!("rbinit: --camera-shim: no camera provider HAL or cameraserver in this image");
+        }
     }
     // wire dump of the union reply real libbinder has to parse (checkService2 / getService2)
     for (name, code) in [("checkService2", rbsm::tx::CHECK_SERVICE2), ("getService2", rbsm::tx::GET_SERVICE2), ("checkService", rbsm::tx::CHECK_SERVICE)] {

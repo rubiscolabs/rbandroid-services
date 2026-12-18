@@ -138,24 +138,64 @@ impl Parcelable for AppCompatTaskInfo {
 
 // ---- PictureInPictureParams -------------------------------------------------------------------
 
-/// `android.app.PictureInPictureParams` (`PictureInPictureParams.java:350-376` read,
-/// `:714-762` write), without `RemoteAction`s: each optional field is `int32 1 + value` or `int32 0`.
+/// `android.app.RemoteAction` (`RemoteAction.java:43-50` read, `:155-162` write): an `Icon`, two `CharSequence`s (`TextUtils`
+/// form: kind int32 + String8), the action's `PendingIntent` (one strong binder) and two booleans.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RemoteAction {
+    pub icon: rbabi_notif::icon::Icon,
+    pub title: String,
+    pub content_description: String,
+    /// `None`: a null `PendingIntent` (the creator returns null for a null binder).
+    pub action_intent: Option<BinderRef>,
+    pub enabled: bool,
+    pub should_show_icon: bool,
+}
+
+impl RemoteAction {
+    fn write(&self, p: &mut Parcel) {
+        self.icon.write(p).expect("Icon.writeToParcel");
+        rbabi_app::util::write_char_sequence(p, Some(&self.title));
+        rbabi_app::util::write_char_sequence(p, Some(&self.content_description));
+        write_binder(p, self.action_intent.as_ref());
+        p.write_bool(self.enabled);
+        p.write_bool(self.should_show_icon);
+    }
+    fn read(p: &mut Parcel) -> PResult<RemoteAction> {
+        let icon = rbabi_notif::icon::Icon::read(p).map_err(|_| BAD_TYPE)?;
+        Ok(RemoteAction {
+            icon,
+            title: rbabi_app::util::read_char_sequence(p)?.unwrap_or_default(),
+            content_description: rbabi_app::util::read_char_sequence(p)?.unwrap_or_default(),
+            action_intent: read_binder(p)?,
+            enabled: p.read_bool()?,
+            should_show_icon: p.read_bool()?,
+        })
+    }
+}
+
+/// `android.app.PictureInPictureParams` (`PictureInPictureParams.java:350-376` read, `:714-762` write): each optional
+/// field is `int32 1 + value` or `int32 0`.
 ///
-/// Order: aspectRatio (`Rational`: num, den), expandedAspectRatio, user actions (`1` + typed list),
-/// typed close action, sourceRectHint (`1` + Rect), autoEnterEnabled (`1` + boolean),
-/// seamlessResizeEnabled, title (`1` + CharSequence), subtitle, isLaunchIntoPip.
-/// A `RemoteAction` holds a `PendingIntent` and an `Icon`; Rubisco has no PiP, so parameters that
-/// carry actions are refused (`BAD_TYPE`) on read and never written.
+/// Order: aspectRatio (`Rational`: num, den), expandedAspectRatio, user actions (`1` + `writeTypedList`: count, then
+/// `int32 1` + [`RemoteAction`] each), typed close action (`int32 1` + action | `0`), sourceRectHint (`1` + Rect),
+/// autoEnterEnabled (`1` + boolean), seamlessResizeEnabled, title (`1` + CharSequence), subtitle, isLaunchIntoPip.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PictureInPictureParams {
     pub aspect_ratio: Option<(i32, i32)>,
     pub expanded_aspect_ratio: Option<(i32, i32)>,
+    /// `None` = never set (`int32 0`); `Some(vec![])` = set to no actions.
+    pub actions: Option<Vec<RemoteAction>>,
+    pub close_action: Option<RemoteAction>,
     pub source_rect_hint: Option<Rect>,
     pub auto_enter_enabled: Option<bool>,
     pub seamless_resize_enabled: Option<bool>,
     pub title: Option<String>,
     pub subtitle: Option<String>,
     pub is_launch_into_pip: Option<bool>,
+}
+
+impl rbabi_intent::value::NamedParcelable for PictureInPictureParams {
+    const CLASS_NAME: &'static str = "android.app.PictureInPictureParams";
 }
 
 fn write_rational(p: &mut Parcel, r: Option<(i32, i32)>) {
@@ -188,8 +228,24 @@ impl Parcelable for PictureInPictureParams {
     fn write_to_parcel(&self, p: &mut Parcel) {
         write_rational(p, self.aspect_ratio);
         write_rational(p, self.expanded_aspect_ratio);
-        p.write_i32(0); // no user actions
-        p.write_i32(0); // no close action (writeTypedObject(null))
+        match &self.actions {
+            Some(list) => {
+                p.write_i32(1);
+                p.write_i32(list.len() as i32); // writeTypedList: count, then writeTypedObject each
+                for a in list {
+                    p.write_i32(1);
+                    a.write(p);
+                }
+            }
+            None => p.write_i32(0),
+        }
+        match &self.close_action {
+            Some(a) => {
+                p.write_i32(1);
+                a.write(p);
+            }
+            None => p.write_i32(0), // writeTypedObject(null)
+        }
         match &self.source_rect_hint {
             Some(r) => {
                 p.write_i32(1);
@@ -206,15 +262,26 @@ impl Parcelable for PictureInPictureParams {
     fn read_from_parcel(p: &mut Parcel) -> PResult<Self> {
         let aspect_ratio = read_rational(p)?;
         let expanded_aspect_ratio = read_rational(p)?;
-        if p.read_i32()? != 0 {
-            return Err(BAD_TYPE); // user actions (RemoteAction): not modelled
-        }
-        if p.read_i32()? != 0 {
-            return Err(BAD_TYPE); // close action
-        }
+        let actions = if p.read_i32()? != 0 {
+            // `readTypedList`: count (-1 / 0 = empty), each element `readTypedObject`
+            let n = p.read_i32()?;
+            let n = if n <= 0 { 0 } else { rbabi_app::util::check_count(p, n, 8)? };
+            let mut v = Vec::with_capacity(n.min(16));
+            for _ in 0..n {
+                if p.read_i32()? != 0 {
+                    v.push(RemoteAction::read(p)?);
+                }
+            }
+            Some(v)
+        } else {
+            None
+        };
+        let close_action = if p.read_i32()? != 0 { Some(RemoteAction::read(p)?) } else { None };
         Ok(PictureInPictureParams {
             aspect_ratio,
             expanded_aspect_ratio,
+            actions,
+            close_action,
             source_rect_hint: if p.read_i32()? != 0 { Some(Rect::read_from_parcel(p)?) } else { None },
             auto_enter_enabled: read_opt_bool(p)?,
             seamless_resize_enabled: read_opt_bool(p)?,
@@ -330,11 +397,13 @@ impl Parcelable for TaskDescription {
             None => p.write_i32(0),
         }
         match &self.icon {
-            Some(ic) => {
+            // an icon the reader could not decode (a Bitmap, a tint list) cannot be written back: it is dropped (as `TaskDescription.writeToParcel`
+            // does for an icon that is gone) instead of panicking in the binder thread, which answered DEAD_OBJECT to `getRecentTasks` for good
+            Some(ic) if !matches!(ic, TaskIcon::Unparsed { .. }) => {
                 p.write_i32(1);
                 Self::write_icon(p, ic);
             }
-            None => p.write_i32(0),
+            _ => p.write_i32(0),
         }
         p.write_i32(self.color_primary);
         p.write_i32(self.color_background);

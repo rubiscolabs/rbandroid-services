@@ -783,3 +783,43 @@ fn window_state_insets_control_change_item_golden() {
     assert_bytes!(tx_bytes(item.clone()), one("WindowStateInsetsControlChangeItem", &body));
     roundtrip(item);
 }
+
+#[test]
+fn pip_params_with_remote_actions_golden() {
+    // PictureInPictureParams.writeToParcel (:714): actions = int 1 + writeTypedList (count, then `1` + RemoteAction.writeToParcel (:155)
+    // each: Icon (type 2 RESOURCE: String16 package, resId, boolean useMonochrome, float insetScale, int hasTint, int blendMode),
+    // title and contentDescription as TextUtils.writeToParcel (kind 1 + String8), the PendingIntent's strong binder, enabled, shouldShowIcon),
+    // then the close action as a typed object (`1` + the same, or 0).
+    use rbabi_lifecycle::taskinfo::RemoteAction;
+    use rbabi_notif::icon::Icon;
+    let ic = Icon::with_resource("com.example", 0x7f08_0001);
+    let a = RemoteAction { icon: ic.clone(), title: "Pause".into(), content_description: "Pause playback".into(), action_intent: None, enabled: true, should_show_icon: false };
+    let pp = PictureInPictureParams { actions: Some(vec![a.clone(), a.clone()]), close_action: Some(a.clone()), ..Default::default() };
+    let bytes = bytes_of(&pp);
+    // no aspect ratio, no expanded ratio, actions set, two of them
+    let mut head = Exp::new();
+    head.i(0).i(0).i(1).i(2).i(1);
+    let head = head.done();
+    assert_eq!(&bytes[..head.len()], head.as_slice(), "header of the list");
+    // the first action's icon: type, package, res id, monochrome, inset scale, no tint, blend mode SRC_IN (5)
+    let mut icon = Exp::new();
+    icon.i(2).s16(Some("com.example")).i(0x7f08_0001).b(false).raw(&0f32.to_le_bytes()).i(0).i(5);
+    let off = 5 * 4;
+    let icon = icon.done();
+    assert_eq!(&bytes[off..off + icon.len()], icon.as_slice(), "RemoteAction.mIcon");
+    // round trip, including the second action and the close action
+    let mut p = Parcel::new();
+    pp.write_to_parcel(&mut p);
+    p.rewind();
+    let back = PictureInPictureParams::read_from_parcel(&mut p).unwrap();
+    assert_eq!(p.data_avail(), 0);
+    assert_eq!(back, pp);
+    assert_eq!(back.actions.as_ref().unwrap().len(), 2);
+    assert_eq!(back.close_action.as_ref().unwrap().title, "Pause");
+    // an empty list stays "set" (an app clearing its actions)
+    let none = PictureInPictureParams { actions: Some(vec![]), ..Default::default() };
+    let mut p = Parcel::new();
+    none.write_to_parcel(&mut p);
+    p.rewind();
+    assert_eq!(PictureInPictureParams::read_from_parcel(&mut p).unwrap().actions, Some(vec![]));
+}

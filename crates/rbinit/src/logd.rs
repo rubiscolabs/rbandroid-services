@@ -148,7 +148,7 @@ impl Logd {
             msg.msg_iov = &mut iov;
             msg.msg_iovlen = 1;
             msg.msg_control = cbuf.as_mut_ptr().cast();
-            msg.msg_controllen = cbuf.len();
+            msg.msg_controllen = cbuf.len() as _; // `as _`: usize on glibc, u32 on musl
             // SAFETY: msg points at live buffers for the duration of the call.
             let n = unsafe { libc::recvmsg(fd.as_raw_fd(), &mut msg, 0) };
             if n < 0 {

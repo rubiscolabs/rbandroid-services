@@ -1,0 +1,20 @@
+[package]
+name = "rbdesk"
+description = "Desktop integration bridges of the Android stack: clipboard, open-with / share, media sessions (MPRIS), screen capture portal, roles."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "rbdesk"
+path = "src/lib.rs"
+
+[dependencies]
+libc.workspace = true
+rbshell = { path = "../rbshell" }
+rbpm = { path = "../rbpm" }
+rbwayland = { path = "../rbwayland" }
+
+[dev-dependencies]
+rbsf = { path = "../rbsf" }

@@ -41,6 +41,17 @@ pub const USER_CURRENT_OR_SELF: i32 = -3;
 /// `ActivityManager.PROCESS_STATE_TOP`.
 const DEFAULT_PROC_STATE_TOP: i32 = PROCESS_STATE_TOP;
 
+/// An activity finished (what the observer of [`TaskService::set_result_observer`] sees).
+#[derive(Clone, Debug)]
+pub struct ActivityResult {
+    pub component: rbtask::ComponentName,
+    /// The intent the activity was started with.
+    pub launch: Option<rbabi_intent::Intent>,
+    pub result_code: i32,
+    /// The result intent it set.
+    pub data: Option<rbabi_intent::Intent>,
+}
+
 /// Configuration of the service.
 #[derive(Clone)]
 pub struct TaskServiceConfig {
@@ -69,6 +80,9 @@ struct CheckerPolicy(Arc<dyn PermissionChecker>);
 impl rbtask::Policy for CheckerPolicy {
     fn check_permission(&self, permission: &str, pid: Pid, uid: Uid) -> bool {
         self.0.check_permission(permission, pid, uid)
+    }
+    fn check_pip_app_op(&self, uid: Uid, package: &str) -> bool {
+        self.0.check_pip_app_op(uid, package)
     }
 }
 
@@ -113,6 +127,8 @@ pub(crate) struct Extras {
     pub task_cfg: HashMap<TaskId, CoreConfig>,
     pub default_cfg: CoreConfig,
     pub config_seq: i32,
+    /// Icons and `PendingIntent`s of the picture-in-picture `RemoteAction`s (the core carries handles).
+    pub pip: crate::pip::PipAssets,
 }
 
 pub(crate) struct State {
@@ -132,12 +148,15 @@ pub(crate) enum Action {
 
 pub(crate) enum WmCall {
     Added { token: SpIBinder, id: ActivityToken, task: TaskId, component: WireComponent },
+    Starting { token: SpIBinder, id: ActivityToken, task: TaskId, component: WireComponent, new_task: bool, process_running: bool },
     Removed { token: SpIBinder, id: ActivityToken, task: TaskId },
     Moved { token: SpIBinder, id: ActivityToken, from: TaskId, to: TaskId },
     Visibility { token: SpIBinder, id: ActivityToken, visible: bool },
 }
 
 pub(crate) enum ShellCall {
+    /// `ShellTasks::pip_changed`
+    Pip(TaskId, Option<Box<PipWindow>>),
     Created { task: TaskId, real_activity: Option<WireComponent>, affinity: Option<String>, resizeable: bool, user_id: i32 },
     Removed(TaskId),
     ToFront(TaskId),
@@ -147,6 +166,8 @@ pub(crate) enum ShellCall {
 }
 
 pub(crate) enum ListenerCall {
+    ActivityPinned { package: String, user_id: i32, task: TaskId },
+    ActivityUnpinned,
     TaskCreated { task: TaskId, component: Option<WireComponent> },
     TaskRemoved(TaskId),
     MovedToFront(Box<RunningTaskInfo>),
@@ -168,11 +189,29 @@ pub(crate) struct Inner {
     pub controller: Mutex<Option<SpIBinder>>,
     pub atm: Mutex<Option<SpIBinder>>,
     pub intent_senders: Mutex<Option<Arc<dyn crate::atm::IntentSenderResolver>>>,
+    pub assist_sink: Mutex<Option<Arc<dyn crate::atm::AssistReportSink>>>,
+    /// activities that are not started as Android activities (`StartHook`)
+    pub start_hook: Mutex<Option<Arc<dyn StartHook>>>,
+    pub uri_grant_hook: Mutex<Option<Arc<dyn UriGrantHook>>>,
     pub shutdown: AtomicBool,
     pub timer: (Mutex<bool>, Condvar),
     /// Counters for tests and dumps.
     pub send_failures: std::sync::atomic::AtomicU64,
     pub transactions_sent: std::sync::atomic::AtomicU64,
+}
+
+/// An activity that is not an Android activity: the launch of a component of such a package (the Linux bridge, docs/core/desktop-bridges.md)
+/// is handed over instead of creating an activity record and a process. `handle` returns the `START_*` result code, or `None` when the
+/// component is not the hook's.
+pub trait StartHook: Send + Sync {
+    fn handle(&self, intent: &WireIntent, component: &CoreComponent, caller_uid: i32) -> Option<i32>;
+}
+
+/// `FLAG_GRANT_READ_URI_PERMISSION` / `FLAG_GRANT_WRITE_URI_PERMISSION` of an intent that starts an activity or is the result of one: the target gets access to
+/// the content URIs the intent carries (`ActivityStarter` / `ActivityRecord.sendResult` -> `UriGrantsManagerInternal`). The system composition supplies the grants.
+pub trait UriGrantHook: Send + Sync {
+    /// `from_uid` hands `intent`'s URIs to `to_package` (user `user`). Never fails the start: a refused grant only means the target cannot read.
+    fn grant(&self, intent: &WireIntent, from_uid: i32, to_package: &str, user: i32);
 }
 
 /// The handle every part of the system uses: binder entry points, the activity-manager adapter, the shell.
@@ -220,6 +259,11 @@ pub struct StartArgs<'a> {
 }
 
 impl TaskService {
+    /// The configuration of the default display's root (what a `DisplayAreaInfo` of the default display carries).
+    pub fn default_wire_config(&self) -> WireConfig {
+        self.with_state(|st| config_to_wire(&st.x.default_cfg, st.x.config_seq))
+    }
+
     /// Creates the service. Nothing is registered anywhere yet: see [`crate::install`].
     pub fn new(cfg: TaskServiceConfig, hosts: Hosts) -> TaskService {
         let default_cfg = cfg.core.default_configuration.clone();
@@ -242,6 +286,7 @@ impl TaskService {
                     task_cfg: HashMap::new(),
                     default_cfg,
                     config_seq: 1,
+                    pip: Default::default(),
                 },
             }),
             queue: Mutex::new(VecDeque::new()),
@@ -253,6 +298,9 @@ impl TaskService {
             controller: Mutex::new(None),
             atm: Mutex::new(None),
             intent_senders: Mutex::new(None),
+            assist_sink: Mutex::new(None),
+            start_hook: Mutex::new(None),
+            uri_grant_hook: Mutex::new(None),
             shutdown: AtomicBool::new(false),
             timer: (Mutex::new(false), Condvar::new()),
             send_failures: Default::default(),
@@ -435,6 +483,60 @@ impl TaskService {
         let _ = rbabi_lifecycle::schedule_enter_animation_complete(&sent.0, &sent.1);
     }
 
+    /// The `IApplicationThread` of the process an activity runs in (autofill asks the app for its view structure through it).
+    pub fn activity_thread(&self, id: ActivityToken) -> Option<SpIBinder> {
+        let (name, uid) = self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).core.0.activity_process(id)?;
+        self.inner.directory.thread_of_process(&name, uid)
+    }
+
+    /// Plugs the hook that takes over launches of components that are not Android activities.
+    pub fn set_uri_grant_hook(&self, hook: Arc<dyn UriGrantHook>) {
+        *self.inner.uri_grant_hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    /// Hands the URIs of `intent` to `to_package` when it asks for it (`FLAG_GRANT_READ/WRITE_URI_PERMISSION`). Outside the state lock: the grants ask the package manager.
+    pub(crate) fn grant_uris(&self, intent: &WireIntent, from_uid: i32, to_package: &str, user: i32) {
+        const GRANT_READ_WRITE: i32 = 0x1 | 0x2;
+        if intent.flags & GRANT_READ_WRITE == 0 || to_package.is_empty() {
+            return;
+        }
+        let hook = self.inner.uri_grant_hook.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(h) = hook {
+            h.grant(intent, from_uid, to_package, user);
+        }
+    }
+
+    pub fn set_start_hook(&self, hook: Arc<dyn StartHook>) {
+        *self.inner.start_hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    fn start_hook(&self, info: &Option<(Arc<WireInfo>, bool)>, intent: &WireIntent, caller_uid: i32) -> Option<i32> {
+        let hook = self.inner.start_hook.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+        let (i, _) = info.as_ref()?;
+        hook.handle(intent, &info_component(i), caller_uid)
+    }
+
+    /// Tells `f` whenever an activity finishes, with its launch intent and the result it set (the credential manager follows its
+    /// provider's activity this way). `f` runs under the service lock: it must only queue. The intents are the wire ones the app
+    /// sent (the core only carries handles).
+    pub fn set_result_observer(&self, f: Arc<dyn Fn(&ActivityResult) + Send + Sync>) {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let lookup = st.x.intents.lookup();
+        st.core.0.set_result_observer(Some(Arc::new(move |e: &rbtask::ActivityResultEvent| {
+            f(&ActivityResult {
+                component: e.component.clone(),
+                launch: lookup.get(&e.intent).map(|i| (*i).clone()),
+                result_code: e.result_code,
+                data: e.data.as_ref().and_then(|d| lookup.get(d)).map(|i| (*i).clone()),
+            })
+        })));
+    }
+
+    /// Where `IActivityTaskManager.reportAssistContextExtras` goes (the autofill service).
+    pub fn set_assist_sink(&self, sink: Arc<dyn crate::atm::AssistReportSink>) {
+        *self.inner.assist_sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(sink);
+    }
+
     /// The activity a token binder stands for.
     pub fn activity_for_binder(&self, b: &SpIBinder) -> Option<ActivityToken> {
         let k = local_key(b)?;
@@ -503,6 +605,11 @@ impl TaskService {
         self.with_state(|st| st.core.0.set_task_visible(task, visible))
     }
 
+    /// The task manager's real focused task (top-most visible task with a running activity): what the shell's idea of "the front window" is checked against.
+    pub fn focused_task(&self) -> Option<TaskId> {
+        self.with_state(|st| st.core.0.focused_task())
+    }
+
     pub fn set_focused_task(&self, task: TaskId) -> bool {
         self.with_state(|st| st.core.0.set_focused_task(task))
     }
@@ -520,6 +627,12 @@ impl TaskService {
         self.with_state(|st| {
             st.x.task_cfg.insert(task, config.clone());
             st.core.0.set_task_configuration(task, config);
+            // a pinned task keeps its windowing mode: the core's configuration is the one that counts
+            if st.core.0.task_in_pip(task) {
+                if let Some(c) = st.core.0.task_configuration(task) {
+                    st.x.task_cfg.insert(task, c);
+                }
+            }
         });
     }
 
@@ -545,8 +658,9 @@ impl TaskService {
                 }
             }
             for t in tasks {
-                let mut tc = st.x.task_cfg.get(&t).cloned().unwrap_or_else(|| c.clone());
-                if let Some((_, b)) = windows.iter().find(|(w, _)| *w == t) {
+                let pinned = st.core.0.task_in_pip(t);
+                let mut tc = if pinned { st.core.0.task_configuration(t) } else { None }.or_else(|| st.x.task_cfg.get(&t).cloned()).unwrap_or_else(|| c.clone());
+                if let (false, Some((_, b))) = (pinned, windows.iter().find(|(w, _)| *w == t)) {
                     tc.bounds = *b;
                 }
                 tc.density_dpi = c.density_dpi;
@@ -560,6 +674,28 @@ impl TaskService {
                 st.core.0.set_task_configuration(t, tc);
             }
         });
+    }
+
+    /// The display turned or was resized under the fullscreen tasks (a phone: the shell rotates the picture, the window is the whole
+    /// screen): the new display size in pixels, and every task whose bounds are still the old display's (the fullscreen ones) takes it.
+    /// One configuration change per task (`screenWidthDp`, `screenHeightDp`, bounds, orientation); a no-op when nothing changes.
+    pub fn set_display_follow(&self, width_px: i32, height_px: i32, density_dpi: i32) {
+        let (old, windows) = self.with_state(|st| {
+            let old = st.x.default_cfg.bounds;
+            let ws: Vec<(TaskId, [i32; 4])> = st
+                .core
+                .0
+                .task_z_order()
+                .into_iter()
+                .filter(|t| st.x.task_cfg.get(t).map(|c| c.bounds).unwrap_or(old) == old)
+                .map(|t| (t, [0, 0, width_px, height_px]))
+                .collect();
+            (old, ws)
+        });
+        let same = old == [0, 0, width_px, height_px] && self.with_state(|st| st.x.default_cfg.density_dpi) == density_dpi.max(1);
+        if !same {
+            self.set_display_layout(width_px, height_px, density_dpi, &windows);
+        }
     }
 
     /// Global configuration change (locale, night mode, font scale, density).
@@ -697,11 +833,14 @@ impl TaskService {
         })
     }
 
-    pub(crate) fn core_start_options(o: Option<&Bundle>) -> StartOptions {
+    pub(crate) fn core_start_options(x: &mut Extras, o: Option<&Bundle>) -> StartOptions {
         let ao = ActivityOptions::from_bundle(o);
         StartOptions {
             avoid_move_to_front: ao.avoid_move_to_front,
             launch_task_id: (ao.launch_task_id > 0).then_some(ao.launch_task_id),
+            // `ActivityOptions.makeLaunchIntoPip`
+            launch_into_pip: ao.launch_into_pip_params.as_ref().filter(|p| p.is_launch_into_pip == Some(true)).map(|p| crate::pip::params_from_wire(x, p)),
+            disallow_enter_pip_while_launching: ao.disallow_enter_picture_in_picture_while_launching,
         }
     }
 
@@ -721,7 +860,7 @@ impl TaskService {
             result_who: a.result_who.map(String::from),
             request_code: a.request_code,
             start_flags: a.start_flags,
-            options: Self::core_start_options(a.options),
+            options: Self::core_start_options(&mut st.x, a.options),
             in_task: a.in_task,
             user_id: user,
         };
@@ -740,6 +879,19 @@ impl TaskService {
         let user = self.handle_incoming_user(caller.uid, a.user_id)?;
         let mut intent = a.intent.clone();
         let info = self.resolve_for_start(&mut intent, a.resolved_type, user);
+        if let Some(code) = self.start_hook(&info, &intent, caller.uid) {
+            return Ok(code);
+        }
+        // The package manager's "user action required" intents (`CONFIRM_INSTALL`, `CONFIRM_PRE_APPROVAL`, `CONFIRM_UNINSTALL`) name the placeholder package of the
+        // package installer's UI (`rubisco.shell`): the SHELL shows that dialog, raised by the package manager itself when the request came in. An installer app
+        // (F-Droid) still sends the intent it was handed; it must not fail: its `PendingIntent.send` turns every negative start result into a
+        // `CanceledException` and the app reports the install as failed while the user is still looking at the dialog.
+        if info.is_none() && is_shell_user_action(&intent) {
+            return Ok(0);
+        }
+        if let Some((i, _)) = &info {
+            self.grant_uris(&intent, caller.uid, &info_component(i).package, user);
+        }
         let res = self.with_state(|st| {
             let req = self.build_request(st, caller, &a, user, info, &intent);
             st.core.0.start_activity(req)
@@ -879,7 +1031,14 @@ impl TaskService {
         ti.top_activity_type = rbabi_lifecycle::ACTIVITY_TYPE_STANDARD;
         ti.top_activity_info = top_info;
         ti.launch_into_pip_host_task_id = -1;
-        ti.last_parent_task_id_before_pip = -1;
+        ti.last_parent_task_id_before_pip = core.pip_last_parent(task).unwrap_or(-1);
+        ti.picture_in_picture_params = core.task_pip_params(task).map(|p| crate::pip::params_to_wire(&st.x, &p));
+        ti.should_dock_big_overlays = core.top_activity(task).is_some_and(|a| core.activity_should_dock_big_overlays(a));
+        if let Some(a) = core.top_activity(task) {
+            if core.activity_pip_params(a).is_some_and(|p| p.is_launch_into_pip()) {
+                ti.launch_into_pip_host_task_id = core.pip_last_parent(task).unwrap_or(-1);
+            }
+        }
         ti.min_width = -1;
         ti.min_height = -1;
         ti.parent_task_id = -1;
@@ -1129,7 +1288,7 @@ impl TaskService {
                         should_send_compat_fake_focus: send_compat_fake_focus,
                     }));
                 }
-                Effect::Pause { app, token, finishing, user_leaving, pause_immediately } => {
+                Effect::Pause { app, token, finishing, user_leaving, pause_immediately, auto_entering_pip } => {
                     let t = Self::token_binder_in(st, token);
                     // `TaskFragment.schedulePauseActivity`: new PauseActivityItem(token, finishing, userLeaving,
                     // pauseImmediately (the item's `dontReport`), autoEnteringPip)
@@ -1138,7 +1297,7 @@ impl TaskService {
                         finished: finishing,
                         user_leaving,
                         dont_report: pause_immediately,
-                        auto_entering_pip: false,
+                        auto_entering_pip,
                     }));
                 }
                 Effect::Stop { app, token } => {
@@ -1177,6 +1336,11 @@ impl TaskService {
                 Effect::ConfigChange { app, token, config } => {
                     let t = Self::token_binder_in(st, token);
                     let task = st.core.0.task_of_activity(token);
+                    // `ActivityThread.handleActivityConfigurationChanged` drops a configuration whose seq is not newer than the one the
+                    // activity already handled ("Activity already handled newer configuration"): every change gets its own seq, or a
+                    // second change that no global configuration change separates from the first (a PiP window resized, expanded) is lost
+                    st.x.config_seq += 1;
+                    eprintln!("rbserver: task: config-change activity#{} {}x{}dp windowing_mode={} seq={}", token.0, config.screen_width_dp, config.screen_height_dp, config.windowing_mode, st.x.config_seq);
                     push_item!(app, ClientTransactionItem::ActivityConfigurationChange(ActivityConfigurationChangeItem {
                         activity_token: BinderRef(t),
                         configuration: config_to_wire(&config, st.x.config_seq),
@@ -1209,6 +1373,45 @@ impl TaskService {
                         on_top,
                     }));
                 }
+                Effect::EnterPipRequested { app, token } => {
+                    let t = Self::token_binder_in(st, token);
+                    push_item!(app, ClientTransactionItem::EnterPipRequested(EnterPipRequestedItem { activity_token: BinderRef(t) }));
+                }
+                Effect::PipUiState { app, token, stashed, transitioning_to_pip } => {
+                    let t = Self::token_binder_in(st, token);
+                    push_item!(app, ClientTransactionItem::PipStateTransaction(PipStateTransactionItem {
+                        activity_token: BinderRef(t),
+                        pip_state: PictureInPictureUiState { is_stashed: stashed, is_transitioning_to_pip: transitioning_to_pip },
+                    }));
+                }
+                Effect::PipModeChanged { task, pinned } => {
+                    flush!();
+                    let w = if pinned { Self::pip_window_in(st, task) } else { None };
+                    if pinned {
+                        // the task's configuration is the core's now (windowing mode, bounds): later display changes start from it
+                        if let Some(c) = st.core.0.task_configuration(task) {
+                            st.x.task_cfg.insert(task, c);
+                        }
+                    }
+                    actions.push(Action::Shell(ShellCall::Pip(task, w.map(Box::new))));
+                }
+                Effect::PipParamsChanged { task } => {
+                    flush!();
+                    if let Some(w) = Self::pip_window_in(st, task) {
+                        if let Some(c) = st.core.0.task_configuration(task) {
+                            st.x.task_cfg.insert(task, c);
+                        }
+                        actions.push(Action::Shell(ShellCall::Pip(task, Some(Box::new(w)))));
+                    }
+                }
+                Effect::ActivityPinned { task, package, user_id } => {
+                    flush!();
+                    actions.push(Action::Listeners(ListenerCall::ActivityPinned { package, user_id, task }));
+                }
+                Effect::ActivityUnpinned => {
+                    flush!();
+                    actions.push(Action::Listeners(ListenerCall::ActivityUnpinned));
+                }
                 Effect::RequestFinish { token } => {
                     flush!();
                     if let Some(cb) = st.x.back_callbacks.remove(&token) {
@@ -1219,6 +1422,13 @@ impl TaskService {
                     flush!();
                     let b = Self::token_binder_in(st, token);
                     actions.push(Action::Wm(WmCall::Added { token: b, id: token, task, component: comp_to_wire(&component) }));
+                }
+                Effect::StartingWindow { token, task, new_task, process_running } => {
+                    flush!();
+                    let b = Self::token_binder_in(st, token);
+                    if let Some(component) = st.core.0.activity_component(token) {
+                        actions.push(Action::Wm(WmCall::Starting { token: b, id: token, task, component: comp_to_wire(&component), new_task, process_running }));
+                    }
                 }
                 Effect::ActivityRemoved { token, task } => {
                     flush!();
@@ -1353,6 +1563,7 @@ impl TaskService {
                     let wm = &self.inner.hosts.wm;
                     match c {
                         WmCall::Added { token, id, task, component } => wm.activity_added(&token, id, task, &component),
+                        WmCall::Starting { token, id, task, component, new_task, process_running } => wm.starting_window(&token, id, task, &component, new_task, process_running),
                         WmCall::Removed { token, id, task } => wm.activity_removed(&token, id, task),
                         WmCall::Moved { token, id, from, to } => wm.activity_moved(&token, id, from, to),
                         WmCall::Visibility { token, id, visible } => wm.window_visibility(&token, id, visible),
@@ -1361,6 +1572,7 @@ impl TaskService {
                 Action::Shell(c) => {
                     let sh = &self.inner.hosts.shell;
                     match c {
+                        ShellCall::Pip(t, w) => sh.pip_changed(t, w.as_deref()),
                         ShellCall::Created { task, real_activity, affinity, resizeable, user_id } => {
                             sh.task_created(task, real_activity.as_ref(), affinity.as_deref(), resizeable, user_id)
                         }
@@ -1425,6 +1637,8 @@ impl TaskService {
                 l.transact(code, &d, FLAG_ONEWAY).map(|_| ())
             };
             let r: Result<(), Status> = match &call {
+                ListenerCall::ActivityPinned { package, user_id, task } => proxy.on_activity_pinned(package, *user_id, *task, *task),
+                ListenerCall::ActivityUnpinned => proxy.on_activity_unpinned(),
                 ListenerCall::TaskCreated { task, component } => match component {
                     Some(c) => proxy.on_task_created(*task, c),
                     None => Ok(()),
@@ -1455,5 +1669,35 @@ impl TaskService {
         if !dead.is_empty() {
             self.inner.listeners.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| !dead.iter().any(|d| d.ptr_eq(x)));
         }
+    }
+}
+
+/// An intent for the package installer's UI, which the shell stands in for (see `start_resolved`).
+pub(crate) fn is_shell_user_action(intent: &WireIntent) -> bool {
+    intent.package.as_deref() == Some("rubisco.shell")
+        && intent.component.is_none()
+        && matches!(
+            intent.action.as_deref(),
+            Some("android.content.pm.action.CONFIRM_INSTALL" | "android.content.pm.action.CONFIRM_PRE_APPROVAL" | "android.content.pm.action.CONFIRM_UNINSTALL" | "android.intent.action.UNINSTALL_PACKAGE" | "android.intent.action.DELETE")
+        )
+}
+
+#[cfg(test)]
+mod shell_user_action_tests {
+    use super::*;
+
+    #[test]
+    fn the_installers_confirmation_intents_are_the_shells() {
+        let mut i = WireIntent::with_action("android.content.pm.action.CONFIRM_PRE_APPROVAL");
+        i.package = Some("rubisco.shell".into());
+        assert!(is_shell_user_action(&i));
+        i.action = Some("android.content.pm.action.CONFIRM_INSTALL".into());
+        assert!(is_shell_user_action(&i));
+        // other packages, other actions, explicit components are ordinary starts
+        i.package = Some("com.example".into());
+        assert!(!is_shell_user_action(&i));
+        let mut j = WireIntent::with_action("android.intent.action.VIEW");
+        j.package = Some("rubisco.shell".into());
+        assert!(!is_shell_user_action(&j));
     }
 }

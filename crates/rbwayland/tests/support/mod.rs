@@ -45,6 +45,10 @@ pub struct Opts {
     pub wm_base_version: u32,
     /// globals left out of the registry (by interface name)
     pub omit: Vec<&'static str>,
+    /// advertise `zwlr_layer_shell_v1` (sway, KWin, Hyprland: the picture-in-picture overlay)
+    pub layer_shell: bool,
+    /// advertise a `wl_seat` with a touchscreen (`Cmd::Touch` sends the `wl_touch` events)
+    pub touch: bool,
 }
 
 pub fn fourcc(s: &[u8; 4]) -> u32 {
@@ -66,6 +70,8 @@ impl Default for Opts {
             dmabuf_formats: vec![(fourcc(b"AB24"), 0), (fourcc(b"AB24"), MOD_INVALID), (fourcc(b"XB24"), 0), (fourcc(b"AR24"), 0)],
             wm_base_version: 6,
             omit: vec![],
+            layer_shell: false,
+            touch: false,
         }
     }
 }
@@ -87,6 +93,8 @@ pub enum Cmd {
     FrameDone,
     /// fire presentation feedback (`presented`) of every surface; `discard` = `discarded` instead
     Present { discard: bool },
+    /// `zwlr_layer_surface_v1.closed` for layer surface number `layer` (creation order)
+    LayerClosed { layer: usize },
     Release(u32),
     ReleaseAll,
     Scale(u32),
@@ -99,6 +107,18 @@ pub enum Cmd {
     /// a fatal protocol error towards the client, then close
     Fail,
     Stop,
+    /// a `wl_touch` event on the surface of toplevel number `top` (creation order); needs `Opts::touch`
+    Touch { top: usize, ev: TouchEv },
+}
+
+/// What a touchscreen says (`wl_touch`): positions in surface-local logical pixels.
+#[derive(Clone, Copy, Debug)]
+pub enum TouchEv {
+    Down { id: i32, x: f64, y: f64 },
+    Motion { id: i32, x: f64, y: f64 },
+    Up { id: i32 },
+    Frame,
+    Cancel,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -113,6 +133,23 @@ pub struct TopView {
     pub sent_serial: u32,
     pub geometry: Option<(i32, i32, i32, i32)>,
     pub mapped: bool,
+    pub min_size: Option<(i32, i32)>,
+    pub max_size: Option<(i32, i32)>,
+}
+
+/// A `zwlr_layer_surface_v1` as the fake saw it.
+#[derive(Clone, Debug, Default)]
+pub struct LayerView {
+    pub surface: u32,
+    pub namespace: String,
+    pub layer: u32,
+    pub anchor: u32,
+    pub size: (u32, u32),
+    pub margin: (i32, i32, i32, i32),
+    pub keyboard: u32,
+    pub configured: bool,
+    pub alive: bool,
+    pub sent_serial: u32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -169,6 +206,7 @@ pub struct View {
     pub errors: Vec<String>,
     pub globals: Vec<String>,
     pub toplevels: Vec<TopView>,
+    pub layers: Vec<LayerView>,
     pub surfaces: BTreeMap<u32, SurfView>,
     pub buffers: BTreeMap<u32, BufView>,
     pub pongs: u32,
@@ -472,6 +510,7 @@ enum Role {
     None,
     Sub,
     Toplevel,
+    Layer,
 }
 
 struct Surf {
@@ -528,6 +567,10 @@ enum Kind {
     AlphaManager,
     AlphaSurface { surface: u32 },
     Output,
+    LayerShell,
+    LayerSurface { surface: u32, index: usize },
+    Seat,
+    Touch,
 }
 
 struct SObj {
@@ -549,6 +592,7 @@ struct Client {
     surfaces: BTreeMap<u32, Surf>,
     bufs: BTreeMap<u32, BufInfo>,
     tops: Vec<TopView>,
+    layers: Vec<LayerView>,
     top_ids: Vec<u32>,
     serial: u32,
     dead: bool,
@@ -611,6 +655,12 @@ impl Client {
         if opts.output.is_some() {
             add("wl_output", 4);
         }
+        if opts.layer_shell {
+            add("zwlr_layer_shell_v1", 4);
+        }
+        if opts.touch {
+            add("wl_seat", 7);
+        }
         let mut objs = HashMap::new();
         objs.insert(1, SObj { iface: &proto::wl_display::INTERFACE, version: 1, kind: Kind::Display });
         let mods: HashSet<(u32, u64)> = opts.dmabuf_formats.iter().cloned().collect();
@@ -621,6 +671,7 @@ impl Client {
             surfaces: BTreeMap::new(),
             bufs: BTreeMap::new(),
             tops: vec![],
+            layers: vec![],
             top_ids: vec![],
             serial: 100,
             dead: false,
@@ -985,7 +1036,66 @@ impl Client {
                     sf.cur_buffer = None;
                 }
             }
+            ("xdg_toplevel", "set_min_size") => {
+                let Kind::Toplevel { index, .. } = self.objs[&obj].kind else { return };
+                self.tops[index].min_size = Some((i(&args, 0), i(&args, 1)));
+            }
+            ("xdg_toplevel", "set_max_size") => {
+                let Kind::Toplevel { index, .. } = self.objs[&obj].kind else { return };
+                self.tops[index].max_size = Some((i(&args, 0), i(&args, 1)));
+            }
             ("xdg_toplevel", _) => {}
+            ("zwlr_layer_shell_v1", "get_layer_surface") => {
+                let (id, s, layer) = (u(&args, 0), u(&args, 1), u(&args, 3));
+                let ns = args[4].as_str().unwrap_or("").to_string();
+                let sf = &self.surfaces[&s];
+                if sf.role != Role::None || sf.xdg.is_some() {
+                    return self.fail(obj, zwlr_layer_shell_v1::error::ROLE, "the surface already has a role");
+                }
+                if sf.ever_attached || sf.pending.attach.is_some() {
+                    return self.fail(obj, zwlr_layer_shell_v1::error::ALREADY_CONSTRUCTED, "the surface has a buffer");
+                }
+                if layer > 3 {
+                    return self.fail(obj, zwlr_layer_shell_v1::error::INVALID_LAYER, "invalid layer");
+                }
+                let index = self.layers.len();
+                self.layers.push(LayerView { surface: s, namespace: ns, layer, alive: true, ..Default::default() });
+                self.new_obj(id, &zwlr_layer_surface_v1::INTERFACE, ver, Kind::LayerSurface { surface: s, index });
+                self.surfaces.get_mut(&s).unwrap().role = Role::Layer;
+            }
+            ("zwlr_layer_shell_v1", _) => {}
+            ("zwlr_layer_surface_v1", "set_size") => {
+                let Kind::LayerSurface { index, .. } = self.objs[&obj].kind else { return };
+                self.layers[index].size = (u(&args, 0), u(&args, 1));
+            }
+            ("zwlr_layer_surface_v1", "set_anchor") => {
+                let Kind::LayerSurface { index, .. } = self.objs[&obj].kind else { return };
+                self.layers[index].anchor = u(&args, 0);
+            }
+            ("zwlr_layer_surface_v1", "set_margin") => {
+                let Kind::LayerSurface { index, .. } = self.objs[&obj].kind else { return };
+                self.layers[index].margin = (i(&args, 0), i(&args, 1), i(&args, 2), i(&args, 3));
+            }
+            ("zwlr_layer_surface_v1", "set_keyboard_interactivity") => {
+                let Kind::LayerSurface { index, .. } = self.objs[&obj].kind else { return };
+                self.layers[index].keyboard = u(&args, 0);
+            }
+            ("zwlr_layer_surface_v1", "ack_configure") => {
+                let Kind::LayerSurface { index, .. } = self.objs[&obj].kind else { return };
+                if u(&args, 0) == self.layers[index].sent_serial {
+                    self.layers[index].configured = true;
+                } else {
+                    self.fail(obj, zwlr_layer_surface_v1::error::INVALID_SURFACE_STATE, "unknown configure serial");
+                }
+            }
+            ("zwlr_layer_surface_v1", "destroy") => {
+                let Kind::LayerSurface { index, surface } = self.objs[&obj].kind else { return };
+                self.layers[index].alive = false;
+                if let Some(sf) = self.surfaces.get_mut(&surface) {
+                    sf.cur_buffer = None;
+                }
+            }
+            ("zwlr_layer_surface_v1", _) => {}
             ("wp_viewporter", "get_viewport") => {
                 let (id, s) = (u(&args, 0), u(&args, 1));
                 if self.surfaces[&s].viewport.is_some() {
@@ -1138,6 +1248,8 @@ impl Client {
                 }
             }
             ("wl_output", "release") => {}
+            ("wl_seat", "get_touch") => self.new_obj(u(&args, 0), &wl_touch::INTERFACE, ver, Kind::Touch),
+            ("wl_touch", "release") => self.delete_id(obj),
             (i, n) => self.fail(obj, wl_display::error::IMPLEMENTATION, &format!("the fake does not implement {i}.{n}")),
         }
     }
@@ -1174,6 +1286,11 @@ impl Client {
             "wp_fractional_scale_manager_v1" => self.new_obj(id, &wp_fractional_scale_manager_v1::INTERFACE, version, Kind::Fractional),
             "zwp_idle_inhibit_manager_v1" => self.new_obj(id, &zwp_idle_inhibit_manager_v1::INTERFACE, version, Kind::IdleManager),
             "wp_alpha_modifier_v1" => self.new_obj(id, &wp_alpha_modifier_v1::INTERFACE, version, Kind::AlphaManager),
+            "zwlr_layer_shell_v1" => self.new_obj(id, &zwlr_layer_shell_v1::INTERFACE, version, Kind::LayerShell),
+            "wl_seat" => {
+                self.new_obj(id, &wl_seat::INTERFACE, version, Kind::Seat);
+                self.send_event(id, wl_seat::ev::CAPABILITIES, vec![Value::Uint(wl_seat::capability::TOUCH)]);
+            }
             "wl_output" => {
                 self.new_obj(id, &wl_output::INTERFACE, version, Kind::Output);
                 let (w, h, r) = self.opts.output.unwrap();
@@ -1318,6 +1435,26 @@ impl Client {
                 }
             }
         }
+        if role == Role::Layer {
+            let idx = self.layers.iter().position(|l| l.surface == s && l.alive);
+            if let Some(idx) = idx {
+                if matches!(st.attach, Some(Some(_))) && !self.layers[idx].configured {
+                    let id = self.objs.iter().find(|(_, o)| matches!(o.kind, Kind::LayerSurface { surface, .. } if surface == s)).map(|(k, _)| *k).unwrap_or(0);
+                    return self.fail(id, proto::zwlr_layer_surface_v1::error::INVALID_SURFACE_STATE, "a buffer was committed before the first configure was acked");
+                }
+                if self.layers[idx].sent_serial == 0 {
+                    // the first commit asks for the configure: the size the client asked for, or the automatic one when it left it to us
+                    let (w, h) = self.layers[idx].size;
+                    let (w, h) = if w == 0 || h == 0 { self.opts.auto_configure.map(|(a, b)| (a as u32, b as u32)).unwrap_or((w, h)) } else { (w, h) };
+                    self.serial += 1;
+                    let serial = self.serial;
+                    self.layers[idx].sent_serial = serial;
+                    if let Some(id) = self.objs.iter().find(|(_, o)| matches!(o.kind, Kind::LayerSurface { index, .. } if index == idx)).map(|(k, _)| *k) {
+                        self.send_event(id, proto::zwlr_layer_surface_v1::ev::CONFIGURE, vec![Value::Uint(serial), Value::Uint(w), Value::Uint(h)]);
+                    }
+                }
+            }
+        }
         if self.effective_sync(s) {
             let sf = self.surfaces.get_mut(&s).unwrap();
             match &mut sf.cached {
@@ -1426,6 +1563,12 @@ impl Client {
     fn command(&mut self, cmd: Cmd) {
         use proto::*;
         match cmd {
+            Cmd::LayerClosed { layer } => {
+                let id = self.objs.iter().find(|(_, o)| matches!(o.kind, Kind::LayerSurface { index, .. } if index == layer)).map(|(k, _)| *k);
+                if let Some(id) = id {
+                    self.send_event(id, zwlr_layer_surface_v1::ev::CLOSED, vec![]);
+                }
+            }
             Cmd::Configure { top, w, h, states } => {
                 if let Some(t) = self.tops.get(top).filter(|t| t.alive).map(|t| t.xdg) {
                     self.configure(t, w, h, states);
@@ -1474,6 +1617,21 @@ impl Client {
                     self.output_events(o, w, h, r);
                 }
             }
+            Cmd::Touch { top, ev } => {
+                let touch = self.objs.iter().find(|(_, o)| matches!(o.kind, Kind::Touch)).map(|(k, _)| *k);
+                let surface = self.tops.get(top).filter(|t| t.alive).map(|t| t.surface);
+                let (Some(touch), Some(surface)) = (touch, surface) else { return };
+                let t = (monotonic_ms() & 0xffff_ffff) as u32;
+                self.serial += 1;
+                let serial = self.serial;
+                match ev {
+                    TouchEv::Down { id, x, y } => self.send_event(touch, wl_touch::ev::DOWN, vec![Value::Uint(serial), Value::Uint(t), Value::Object(surface), Value::Int(id), Value::Fixed(wire::to_fixed(x)), Value::Fixed(wire::to_fixed(y))]),
+                    TouchEv::Motion { id, x, y } => self.send_event(touch, wl_touch::ev::MOTION, vec![Value::Uint(t), Value::Int(id), Value::Fixed(wire::to_fixed(x)), Value::Fixed(wire::to_fixed(y))]),
+                    TouchEv::Up { id } => self.send_event(touch, wl_touch::ev::UP, vec![Value::Uint(serial), Value::Uint(t), Value::Int(id)]),
+                    TouchEv::Frame => self.send_event(touch, wl_touch::ev::FRAME, vec![]),
+                    TouchEv::Cancel => self.send_event(touch, wl_touch::ev::CANCEL, vec![]),
+                }
+            }
             Cmd::DropClient | Cmd::Stop | Cmd::Refuse(_) | Cmd::Fail => {}
         }
     }
@@ -1520,6 +1678,7 @@ impl Client {
         v.frames_fired = self.frames_fired;
         v.presented_sent = self.presented_sent;
         v.toplevels = self.tops.clone();
+        v.layers = self.layers.clone();
         v.globals = self.globals.iter().map(|g| g.1.to_string()).collect();
         for (id, s) in &self.surfaces {
             let dst = s.cur.vp_dst;

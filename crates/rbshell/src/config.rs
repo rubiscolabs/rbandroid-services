@@ -50,6 +50,16 @@ pub struct ShellConfig {
     pub forward_immersive: bool,
     /// Timeout of a call to the shell.
     pub call_timeout: Duration,
+    /// How long a `Keyboard.ShowForApp` counts as "on its way" (the shell's `Inset` has not said the keyboard is up yet): a `startInput` for
+    /// another layout in that time moves the request along; later, a keyboard that is not up is never asked for by a `startInput`.
+    pub keyboard_show_pending: Duration,
+    /// The shell answers `ShowForApp` "ignored" while the app's window is not focused yet (it may be a moment behind the service): the ask is repeated at
+    /// this interval until the keyboard is up or `keyboard_show_pending` is over (zero: never repeated).
+    pub keyboard_show_retry: Duration,
+    /// A call from the shell's keyboard (`CommitText`, `GetSurroundingText`...) that arrives before the field's `startInput` has reached us (the shell's
+    /// keyboard comes up a moment before the editor is connected: the first key of a field was lost, the surrounding text answered "no active input") waits
+    /// up to this long for the input instead of failing (zero: fails at once).
+    pub keyboard_input_wait: Duration,
     /// Where the compositor's input stream connects (None: not served).
     pub input_socket: Option<PathBuf>,
 }
@@ -75,6 +85,9 @@ impl Default for ShellConfig {
             forward_orientation: true,
             forward_immersive: true,
             call_timeout: Duration::from_secs(5),
+            keyboard_show_pending: Duration::from_secs(3),
+            keyboard_show_retry: Duration::from_millis(500),
+            keyboard_input_wait: Duration::from_millis(1500),
             input_socket: None,
         }
     }
@@ -95,7 +108,7 @@ impl ShellConfig {
         app_id.strip_prefix(self.app_id_prefix.as_str()).filter(|p| !p.is_empty())
     }
 
-    pub(crate) fn locale_tag(&self) -> String {
+    pub fn locale_tag(&self) -> String {
         if let Some(l) = &self.locale {
             return l.clone();
         }

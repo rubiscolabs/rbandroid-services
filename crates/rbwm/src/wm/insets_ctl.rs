@@ -33,6 +33,34 @@ pub struct WindowInsetsInput {
     /// The window is an IME window: it never receives its own IME source and always sees a
     /// visible navigation bar (`config_hideNavBarForKeyboard` = false).
     pub is_ime_window: bool,
+    /// The window's task does not cover the display (a desktop window in the display's room, a split-screen half) and the shell has a
+    /// phone profile: the task is a screen of its own, with its own bars, gesture edges, cutout and corners ([`AnchoredInsets`]).
+    pub anchored: Option<AnchoredInsets>,
+}
+
+/// What a phone profile gives ONE task window that is not the whole display: [`ShellInsetsSpec::resolve`] for the window's own size
+/// (and the shell's rotation), moved to the window's place. Replaces the display-level bars / gestures / cutout / corners in that window's
+/// state, as if the window were the phone's screen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnchoredInsets {
+    pub frame: Rect,
+    pub sources: Vec<InsetsSource>,
+    pub cutout: crate::insets::DisplayCutout,
+    pub corners: crate::insets::RoundedCorners,
+}
+
+impl AnchoredInsets {
+    /// Replaces the display-level system-bar, gesture and cutout state of `state` by this one's.
+    pub fn apply(&self, state: &mut InsetsState) {
+        let strip = itype::STATUS_BARS | itype::NAVIGATION_BARS | itype::SYSTEM_GESTURES | itype::MANDATORY_SYSTEM_GESTURES | itype::TAPPABLE_ELEMENT | itype::DISPLAY_CUTOUT;
+        state.sources.retain(|_, s| s.type_ & strip == 0);
+        for s in &self.sources {
+            state.add_source(s.clone());
+        }
+        state.display_frame = self.frame;
+        state.display_cutout = self.cutout.clone();
+        state.rounded_corners = self.corners;
+    }
 }
 
 impl WindowInsetsInput {
@@ -52,6 +80,7 @@ impl WindowInsetsInput {
             local_sources: vec![],
             provided_source_ids: vec![],
             is_ime_window: false,
+            anchored: None,
         }
     }
 }
@@ -63,6 +92,9 @@ impl WindowInsetsInput {
 /// caption-bar stripping of that method is skipped, so we do not strip it either.
 pub fn compute_insets_for_input(raw: &InsetsState, input: &WindowInsetsInput) -> InsetsState {
     let mut state = raw.clone();
+    if let Some(a) = &input.anchored {
+        a.apply(&mut state);
+    }
     for s in &input.local_sources {
         state.add_source(s.clone());
     }
@@ -175,6 +207,7 @@ impl WindowManager {
         st.display_frame = u;
         st.display_cutout = info.display_cutout.clone().unwrap_or_default();
         st.rounded_corners = info.rounded_corners;
+        st.display_shape = Some(info.display_shape.clone());
         let safe = st.display_cutout_safe();
         let put = |st: &mut InsetsState, id: i32, ty: u32, frame: Rect, visible: bool, bounds: &Rect| {
             let s = st.get_or_create_source(id, ty);
@@ -196,11 +229,16 @@ impl WindowManager {
         }
         let nav_mode = self.settings.nav_mode;
         let dc = &self.displays[&d];
+        // `ShellInsetsSpec::follow_bar_requests`: the shell hides both bars while the focused window asks for them hidden
+        let hidden_by_app = self.shell_insets.as_ref().is_some_and(|s| s.follow_bar_requests)
+            && dc.focused_window.and_then(|f| self.windows.get(&f)).is_some_and(|w| w.requested_visible_types & (itype::STATUS_BARS | itype::NAVIGATION_BARS) == 0);
         if let Some(b) = &dc.status {
+            let b = &BarState { frame: b.frame, visible: b.visible && !hidden_by_app };
             put(&mut st, ids::STATUS_BAR, itype::STATUS_BARS, b.frame, b.visible, &u);
             put(&mut st, ids::TAPPABLE_STATUS, itype::TAPPABLE_ELEMENT, b.frame, true, &u);
         }
         if let Some(b) = &dc.nav {
+            let b = &BarState { frame: b.frame, visible: b.visible && !hidden_by_app };
             put(&mut st, ids::NAVIGATION_BAR, itype::NAVIGATION_BARS, b.frame, b.visible, &u);
             put(&mut st, ids::MANDATORY_GESTURES, itype::MANDATORY_SYSTEM_GESTURES, b.frame, true, &u);
             put(&mut st, ids::SYSTEM_GESTURES, itype::SYSTEM_GESTURES, b.frame, true, &u);
@@ -276,6 +314,10 @@ impl WindowManager {
                 .map(|v| v.iter().filter(|p| p.type_ & itype::SYSTEM_BARS != 0).map(|p| p.id).collect())
                 .unwrap_or_default(),
             is_ime_window: w.attrs.type_ == wtype::TYPE_INPUT_METHOD,
+            anchored: match task {
+                Some(t) if !floating => self.anchored_insets(w.display, t.info.bounds, Some(w.requested_visible_types)),
+                _ => None,
+            },
         }
     }
 
@@ -297,7 +339,8 @@ impl WindowManager {
             if !(vis && h > 0) {
                 return vec![];
             }
-            let df = dc.raw.display_frame;
+            // the window's own bounds when it is anchored (a screen of its own in a room), else the display's
+            let df = self.task_of(w).and_then(|t| self.tasks.get(&t)).map(|t| t.info.bounds).filter(|b| !b.is_empty() && self.shell_insets.as_ref().is_some_and(|s| s.has_bars())).unwrap_or(dc.raw.display_frame);
             Rect::new(df.left, df.bottom - h, df.right, df.bottom)
         } else {
             let Some(iw) = self.ime_window(w.display).and_then(|i| self.windows.get(&i)) else { return vec![] };
@@ -446,6 +489,178 @@ impl WindowManager {
         self.place();
     }
 
+    /// The shell's description of the device's safe area (`None` = no insets from the shell). The default display's
+    /// system bars, display cutout, rounded corners, display shape and back-gesture strips follow it from now on, through
+    /// every size, density and rotation change (the bars keep their visibility).
+    pub fn set_shell_insets(&mut self, spec: Option<crate::shell_insets::ShellInsetsSpec>) {
+        if let Some(s) = &spec {
+            self.settings.nav_mode = s.nav_mode;
+        }
+        self.shell_insets = spec;
+        self.apply_shell_insets();
+        self.place();
+    }
+
+    pub fn shell_insets(&self) -> Option<&crate::shell_insets::ShellInsetsSpec> {
+        self.shell_insets.as_ref()
+    }
+
+    /// Recomputes what the shell insets spec decides for display 0 from its current size, density and rotation.
+    pub(crate) fn apply_shell_insets(&mut self) {
+        let Some(mut spec) = self.shell_insets.clone() else { return };
+        if self.shell_room {
+            // a room of windows: the display itself has no bars, cutout or corners (each window brings its own)
+            let keep = (spec.nav_mode, spec.follow_bar_requests);
+            spec = crate::shell_insets::ShellInsetsSpec { nav_mode: keep.0, follow_bar_requests: keep.1, ..Default::default() };
+        }
+        let d: DisplayId = 0;
+        let Some(ld) = self.dm.display(d) else { return };
+        let (w, h, density, rotation) = (ld.spec.width, ld.spec.height, ld.spec.density_dpi, ld.rotation);
+        let r = spec.resolve(w, h, density, rotation);
+        let _ = self.dm.set_panel_geometry(d, r.cutout.clone(), r.corner_radii, r.shape.clone());
+        let Some(dc) = self.displays.get_mut(&d) else { return };
+        let keep = |old: &Option<BarState>| old.as_ref().map(|b| b.visible).unwrap_or(true);
+        dc.status = r.status.map(|f| BarState { frame: f, visible: keep(&dc.status) });
+        dc.nav = r.nav.map(|f| BarState { frame: f, visible: keep(&dc.nav) });
+        for (id, f) in [(ids::GESTURE_LEFT, r.gesture_left), (ids::GESTURE_RIGHT, r.gesture_right)] {
+            match f {
+                Some(f) => {
+                    let mut s = InsetsSource::new(id, itype::SYSTEM_GESTURES);
+                    s.frame = f;
+                    s.visible = true;
+                    dc.extra_sources.insert(id, s);
+                }
+                None => {
+                    dc.extra_sources.remove(&id);
+                }
+            }
+        }
+    }
+
+    /// The insets state of every task of the default display as its (visible, focused) window sees the system bars: the display's, or the task's own
+    /// when it is a screen of its own (`anchored_insets`). For the `--insets-debug` overlay and tools.
+    pub fn task_insets_states(&self, display: DisplayId) -> Vec<(i32, InsetsState)> {
+        let Some(dc) = self.displays.get(&display) else { return vec![] };
+        self.tasks
+            .iter()
+            .filter(|(_, t)| t.info.display == display)
+            .map(|(id, t)| {
+                let mut st = dc.raw.clone();
+                if let Some(a) = self.anchored_insets(display, t.info.bounds, None) {
+                    a.apply(&mut st);
+                }
+                (id.0, st)
+            })
+            .collect()
+    }
+
+    /// The phone profile's insets for a window that is a screen of its own: `None` without a profile or when the window covers the display.
+    /// `requested`: the visible types the window asked for (the bars go when the profile follows requests and it asked for none).
+    pub(crate) fn anchored_insets(&self, d: DisplayId, bounds: Rect, requested: Option<u32>) -> Option<AnchoredInsets> {
+        let spec = self.shell_insets.as_ref().filter(|s| s.has_bars())?;
+        let display = self.displays.get(&d)?.raw.display_frame;
+        if bounds.is_empty() || bounds == display {
+            return None;
+        }
+        let density = self.dm.display(d)?.spec.density_dpi;
+        let rot = self.shell_rotation.rem_euclid(4);
+        let (nw, nh) = if rot % 2 == 1 { (bounds.height(), bounds.width()) } else { (bounds.width(), bounds.height()) };
+        let r = spec.resolve(nw, nh, density, rot);
+        let (dx, dy) = (bounds.left, bounds.top);
+        let moved = |f: Rect| Rect::new(f.left + dx, f.top + dy, f.right + dx, f.bottom + dy);
+        let hidden = spec.follow_bar_requests && requested.is_some_and(|t| t & (itype::STATUS_BARS | itype::NAVIGATION_BARS) == 0);
+        let mut sources = vec![];
+        let mut put = |id: i32, ty: u32, frame: Rect, visible: bool| {
+            let mut s = InsetsSource::new(id, ty);
+            s.frame = frame;
+            s.visible = visible;
+            s.update_side_hint(&bounds);
+            sources.push(s);
+        };
+        if let Some(f) = r.status {
+            put(ids::STATUS_BAR, itype::STATUS_BARS, moved(f), !hidden);
+            put(ids::TAPPABLE_STATUS, itype::TAPPABLE_ELEMENT, moved(f), true);
+        }
+        if let Some(f) = r.nav {
+            put(ids::NAVIGATION_BAR, itype::NAVIGATION_BARS, moved(f), !hidden);
+            put(ids::MANDATORY_GESTURES, itype::MANDATORY_SYSTEM_GESTURES, moved(f), true);
+            put(ids::SYSTEM_GESTURES, itype::SYSTEM_GESTURES, moved(f), true);
+            if spec.nav_mode != NavMode::Gestural {
+                put(ids::TAPPABLE_NAV, itype::TAPPABLE_ELEMENT, moved(f), true);
+            }
+        }
+        if let Some(f) = r.gesture_left {
+            put(ids::GESTURE_LEFT, itype::SYSTEM_GESTURES, moved(f), true);
+        }
+        if let Some(f) = r.gesture_right {
+            put(ids::GESTURE_RIGHT, itype::SYSTEM_GESTURES, moved(f), true);
+        }
+        let mut cutout = r.cutout.rotated(nw, nh, rot);
+        let u = Rect::new(0, 0, bounds.width(), bounds.height());
+        let safe = {
+            let s = cutout.safe_insets;
+            Rect::new(s.left, s.top, u.right - s.right, u.bottom - s.bottom)
+        };
+        let uh = moved(u);
+        if safe.left > u.left {
+            put(ids::CUTOUT_LEFT, itype::DISPLAY_CUTOUT, Rect::new(uh.left, uh.top, uh.left + safe.left, uh.bottom), true);
+        }
+        if safe.top > u.top {
+            put(ids::CUTOUT_TOP, itype::DISPLAY_CUTOUT, Rect::new(uh.left, uh.top, uh.right, uh.top + safe.top), true);
+        }
+        if safe.right < u.right {
+            put(ids::CUTOUT_RIGHT, itype::DISPLAY_CUTOUT, Rect::new(uh.left + safe.right, uh.top, uh.right, uh.bottom), true);
+        }
+        if safe.bottom < u.bottom {
+            put(ids::CUTOUT_BOTTOM, itype::DISPLAY_CUTOUT, Rect::new(uh.left, uh.top + safe.bottom, uh.right, uh.bottom), true);
+        }
+        for (_, b) in cutout.bounds.iter_mut() {
+            *b = moved(*b);
+        }
+        let mut corners = RoundedCorners::from_radii(nw, nh, r.corner_radii).rotate(rot, nw, nh);
+        for c in corners.corners.iter_mut() {
+            if c.radius > 0 {
+                c.cx += dx;
+                c.cy += dy;
+            }
+        }
+        // The shell keyboard's inset: its height is the distance from the bottom edge of the SCREEN the window fills, so it is anchored to the
+        // window's own bounds like the bars (the display is a room, 10240 px tall on the phone: the display-level IME source would sit
+        // far below the window and the app would never see a keyboard).
+        if let Some(dc) = self.displays.get(&d) {
+            if let Some((h, vis)) = dc.ime.shell {
+                if vis && h > 0 {
+                    let mut s = InsetsSource::new(ID_IME, itype::IME);
+                    s.frame = Rect::new(bounds.left, (bounds.bottom - h).max(bounds.top), bounds.right, bounds.bottom);
+                    s.visible = dc.ime.client_visible;
+                    s.update_side_hint(&bounds);
+                    sources.push(s);
+                }
+            }
+        }
+        Some(AnchoredInsets { frame: bounds, sources, cutout, corners })
+    }
+
+    /// The phone's rotation for windows that are screens of their own (`set_shell_insets`'s windows in a display room): they do not turn the
+    /// display, only the safe area inside each window. Quarter turns.
+    pub fn set_shell_rotation(&mut self, quarter_turns: i32) {
+        let q = quarter_turns.rem_euclid(4);
+        if q != self.shell_rotation {
+            self.shell_rotation = q;
+            self.place();
+        }
+    }
+
+    /// The display is a room of freeform desktop windows, not a screen: the profile's bars, cutout and corners are not the display's,
+    /// every window that does not cover it gets them for itself ([`anchored_insets`](Self::anchored_insets)).
+    pub fn set_shell_insets_room(&mut self, room: bool) {
+        if self.shell_room != room {
+            self.shell_room = room;
+            self.apply_shell_insets();
+            self.place();
+        }
+    }
+
     /// Navigation mode (changes the tappable/gesture sources).
     pub fn set_nav_mode(&mut self, mode: NavMode) {
         self.settings.nav_mode = mode;
@@ -560,6 +775,11 @@ impl WindowManager {
         if let Some(t) = token.and_then(|t| self.tokens.get(&t)).and_then(|t| t.activity.as_ref()).and_then(|a| self.tasks.get(&a.task)) {
             if !wmode::is_floating(t.info.windowing_mode) {
                 st.rounded_corner_frame = t.info.bounds;
+            }
+            if !wmode::is_floating(t.info.windowing_mode) {
+                if let Some(a) = self.anchored_insets(display, t.info.bounds, None) {
+                    a.apply(&mut st);
+                }
             }
         }
         st

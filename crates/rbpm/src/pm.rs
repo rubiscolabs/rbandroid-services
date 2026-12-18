@@ -107,6 +107,8 @@ pub struct PackageManager {
     /// `AppsFilter`: implicit visibility grants (recipient uid -> visible uids).
     pub(crate) implicit: BTreeSet<(i32, i32)>,
     pub(crate) retained_implicit: BTreeSet<(i32, i32)>,
+    /// `mIsolatedOwners`: isolated uid (99000.. / app-zygote 90000..) -> the uid of the app it was started for.
+    pub(crate) isolated_owners: BTreeMap<i32, i32>,
     /// Memo of `should_filter` per (calling app id, target app id, user); cleared whenever packages change.
     pub(crate) filter_memo: Mutex<BTreeMap<(i32, i32, i32), bool>>,
     /// Bumped by every change that can alter what the component roster looks like (a package scanned, installed, replaced, removed, hidden,
@@ -149,6 +151,7 @@ impl PackageManager {
             cache,
             implicit: BTreeSet::new(),
             retained_implicit: BTreeSet::new(),
+            isolated_owners: BTreeMap::new(),
             filter_memo: Mutex::new(BTreeMap::new()),
             generation: std::sync::atomic::AtomicU64::new(1),
             rng: Rng(seed | 1),

@@ -121,7 +121,15 @@ impl Allocator {
         let fmt = format::resolve_format(d.format, d.usage);
         let layout = format::compute_layout(d.width as u32, d.height as u32, fmt)?;
         let page_len = page::page_len_for(d.reserved_size as u64).ok_or(AllocError::Unsupported)?;
-        let total = layout.meta_offset as u64 + page_len as u64;
+        let mut total = layout.meta_offset as u64 + page_len as u64;
+        // The phone's GPU stack (Mesa freedreno on msm, verified on the OnePlus 6T) refuses to import a single-plane linear dma-buf
+        // (EGL_BAD_ALLOC "createImageFromDmaBufs failed") smaller than stride * align_up(height, 16): the buffer's size, taken from the
+        // dma-buf itself, must cover the rows its image layout pads to. Pad the END of the allocation (after the metadata page, so every offset
+        // stays where it was). Costs at most 15 rows.
+        if layout.nplanes == 1 {
+            let gpu_min = layout.planes[0].stride as u64 * (d.height as u64).next_multiple_of(16);
+            total = total.max(gpu_min.next_multiple_of(4096));
+        }
         if total > i32::MAX as u64 {
             return Err(AllocError::Unsupported);
         }

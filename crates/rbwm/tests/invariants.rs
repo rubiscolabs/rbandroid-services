@@ -221,6 +221,7 @@ fn run(seed: u64, steps: usize) {
     }
     wm.remove_window(IME_SESSION, WindowId(9000));
     wm.session_died(APP_SESSION);
+    wm.drop_lingering(); // the last frames kept for a window an activity may add again
     t.consume(wm.take_effects());
     check(&wm, &t);
     assert!(t.live.is_empty(), "layers leaked: {:?}", t.live);

@@ -192,6 +192,8 @@ fn services_register_and_a_client_runs_the_whole_window_conversation_over_binder
     // remove: layer destroyed, input channel closed (the client end sees the hang-up)
     c.remove(&win);
     assert_eq!(srv.handles.service.tracked_window_count(), 0);
+    // the removed window's last frame waits for its activity's next window (a relaunch); none comes here
+    srv.handles.service.with_wm(|wm| wm.drop_lingering());
     assert!(srv.surfaces.calls().iter().any(|c| matches!(c, SurfaceCall::Destroy { .. })));
     wait_for("the client end to see EOF", || client_end.receive_message() == Err(rbbinder::status::DEAD_OBJECT));
     drop(srv.ps);
@@ -266,6 +268,8 @@ fn a_killed_client_process_takes_its_session_and_windows_with_it() {
         });
         !srv.shell.effects().iter().any(|e| matches!(e, Effect::RotationChanged { .. }))
     });
+    // the removed window's last frame waits for its activity's next window (a relaunch); none comes here
+    srv.handles.service.with_wm(|wm| wm.drop_lingering());
     let calls = srv.surfaces.calls();
     assert_eq!(calls.iter().filter(|c| matches!(c, SurfaceCall::Create { .. })).count(), calls.iter().filter(|c| matches!(c, SurfaceCall::Destroy { .. })).count());
 }
@@ -300,7 +304,10 @@ fn many_client_threads_over_the_driver() {
     });
     wait_for("all windows gone", || srv.handles.service.tracked_window_count() == 0);
     assert_eq!(srv.input.registered_count(), 0);
+    srv.handles.service.with_wm(|wm| wm.drop_lingering());
     assert!(srv.handles.service.read_wm(|wm| wm.live_layers().is_empty()));
+    // the removed window's last frame waits for its activity's next window (a relaunch); none comes here
+    srv.handles.service.with_wm(|wm| wm.drop_lingering());
     let calls = srv.surfaces.calls();
     assert_eq!(calls.iter().filter(|c| matches!(c, SurfaceCall::Create { .. })).count(), 80);
     assert_eq!(calls.iter().filter(|c| matches!(c, SurfaceCall::Destroy { .. })).count(), 80);

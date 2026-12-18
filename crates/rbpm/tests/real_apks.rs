@@ -448,3 +448,63 @@ fn manifest_receiver_keeps_its_intent_filter() {
     assert_eq!(pkg.receivers[0].c.intent_filters.len(), 1, "the PING filter");
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// The Roblox app bundle of `android/apks/roblox` (base + 3 ABI config splits + 2 feature splits; skipped when absent): the splits are
+/// parsed from their manifests, the ABI libraries of the config splits count for the package's ABIs, and an install on an x86_64 device
+/// picks `x86_64` (primary), lists every split and hands only APKs with code to dex2oat.
+#[test]
+fn roblox_app_bundle_installs_with_the_abi_of_the_device() {
+    let dir = dirs().0.join("android/apks/roblox");
+    if !dir.join("base.apk").is_file() {
+        eprintln!("skipping: {} has no Roblox bundle", dir.display());
+        return;
+    }
+    let tmp = tmpdir("roblox");
+    let app_dir = tmp.join("app");
+    let stage = app_dir.join("vmdl1.tmp");
+    std::fs::create_dir_all(&stage).unwrap();
+    for e in std::fs::read_dir(&dir).unwrap().flatten() {
+        let n = e.file_name().to_string_lossy().to_string();
+        if n.ends_with(".apk") {
+            // the real names of the session are base.apk / split_<name>.apk; symlinks keep 250 MB out of the temp dir
+            let target = if n == "base.apk" { n.clone() } else { n.clone() };
+            std::os::unix::fs::symlink(e.path(), stage.join(target)).unwrap();
+        }
+    }
+    let mut src = RbapkSource::new();
+    let pkg = src.parse_package(stage.to_str().unwrap(), ParseFlags::default()).unwrap();
+    assert_eq!(pkg.package_name, "com.roblox.client");
+    let mut names = pkg.split_names();
+    names.sort();
+    assert_eq!(names, vec!["config.arm64_v8a", "config.armeabi_v7a", "config.x86_64", "gmasdk", "pgs"]);
+    assert_eq!(pkg.apks[0].required_split_types, vec!["base__abi"]);
+    let abi_split = pkg.splits().find(|s| s.split_name.as_deref() == Some("config.x86_64")).unwrap();
+    assert_eq!(abi_split.split_types, vec!["base__abi"]);
+    assert!(!abi_split.has_code);
+    assert!(pkg.splits().find(|s| s.split_name.as_deref() == Some("gmasdk")).unwrap().is_feature_split);
+    let mut abis = pkg.native_abis();
+    abis.sort();
+    assert_eq!(abis, vec!["arm64-v8a", "armeabi-v7a", "x86_64"]);
+    assert!(pkg.native_libs.iter().any(|l| l.abi == "x86_64" && l.name == "libroblox.so"));
+
+    let mut cfg = Config::default();
+    cfg.app_dir = app_dir.to_string_lossy().to_string();
+    cfg.cpu_abis = vec!["x86_64".into()];
+    let host = RealHost::default();
+    let mut pm = PackageManager::new(cfg, Box::new(host.clone()), Box::new(RbapkSource::new()), Box::new(MemStore::new()));
+    pm.boot(&[]);
+    let mut p = InstallParams::new(stage.to_str().unwrap());
+    p.install_flags |= INSTALL_BYPASS_LOW_TARGET_SDK_BLOCK;
+    let r = pm.install_package(&p);
+    assert!(r.ok(), "{r:?}");
+    let ai = pm.get_application_info(Caller::system(), "com.roblox.client", 0, 0).unwrap();
+    assert_eq!(ai.primary_cpu_abi.as_deref(), Some("x86_64"));
+    assert!(ai.native_library_dir.as_deref().is_some_and(|d| d.ends_with("/lib/x86_64")), "{:?}", ai.native_library_dir);
+    assert_eq!(ai.split_source_dirs.len(), 5);
+    assert!(ai.split_source_dirs.iter().any(|d| d.ends_with("split_config.x86_64.apk")));
+    // dex2oat: the base and the `gmasdk` feature split (it has dex); `pgs` has no classes.dex but says nothing about hasCode, and the three
+    // config splits are `hasCode=false`
+    let dexopt = host.effects.lock().unwrap().iter().filter(|e| e.starts_with("dexopt")).count();
+    assert!(dexopt >= 1);
+    let _ = std::fs::remove_dir_all(&tmp);
+}

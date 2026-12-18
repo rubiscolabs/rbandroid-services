@@ -51,8 +51,12 @@ pub struct ShellBridge {
     notify: Arc<NotifyBridge>,
     keyboard: Arc<KeyboardBridge>,
     prompt: Arc<PromptBridge>,
+    vpn: Arc<crate::vpn::VpnBridge>,
     privacy: Arc<PrivacyBridge>,
     statusbar: Arc<StatusBarBridge>,
+    insets: Arc<crate::insets::InsetsBridge>,
+    autofill: Arc<crate::autofill::AutofillBridge>,
+    registry: Arc<crate::credproviders::Registry>,
     desktop: Arc<DesktopEntryWriter>,
     input: Mutex<Option<InputServer>>,
 }
@@ -71,9 +75,14 @@ impl ShellBridge {
         let windows = Arc::new(WindowBridge::new(cfg.clone(), bus.downgrade(), labels.clone()));
         let notify = NotifyBridge::start(cfg.clone(), &bus, labels.clone());
         let keyboard = KeyboardBridge::start(cfg.clone(), &bus);
+        let vpn = crate::vpn::VpnBridge::start(cfg.clone(), &bus);
+        let autofill = crate::autofill::AutofillBridge::start(cfg.clone(), &bus, labels.clone());
+        let registry = crate::credproviders::Registry::start(cfg.clone(), &bus);
+        autofill.set_registry(registry.clone());
         let prompt = PromptBridge::start(cfg.clone(), &bus, labels);
         let privacy = PrivacyBridge::start(cfg.clone(), &bus);
         let statusbar = Arc::new(StatusBarBridge::new(cfg.clone(), bus.downgrade()));
+        let insets = crate::insets::InsetsBridge::start(cfg.clone(), &bus);
         {
             // the shell (re)appeared: it holds none of the display hints and status-bar state we set
             let w = Arc::downgrade(&windows);
@@ -96,7 +105,27 @@ impl ShellBridge {
             bus.request_name(&own, NAME_FLAG_DO_NOT_QUEUE);
         }
         let desktop = Arc::new(DesktopEntryWriter::new(&cfg));
-        Arc::new(ShellBridge { cfg, bus, windows, notify, keyboard, prompt, privacy, statusbar, desktop, input: Mutex::new(None) })
+        Arc::new(ShellBridge { cfg, bus, windows, notify, keyboard, prompt, vpn, privacy, statusbar, insets, autofill, registry, desktop, input: Mutex::new(None) })
+    }
+
+    /// The autofill UI (suggestions in the keyboard strip, save prompt) as the `ShellAutofill` of `rbsvc-autofill`.
+    pub fn autofill(&self) -> Arc<crate::autofill::AutofillBridge> {
+        self.autofill.clone()
+    }
+
+    /// [`ShellBridge::autofill`] as the seam of the autofill service.
+    pub fn autofill_shell(&self) -> Arc<dyn rbsvc_autofill::traits::ShellAutofill> {
+        Arc::new(crate::autofill::AutofillShell(self.autofill.clone()))
+    }
+
+    /// The credential selector as the seam of the credential service.
+    pub fn credential_shell(&self) -> Arc<dyn rbsvc_autofill::credential::ShellCredentials> {
+        Arc::new(crate::autofill::CredentialShell(self.autofill.clone()))
+    }
+
+    /// The Rubisco credential providers (`com.rubisco.Autofill`).
+    pub fn credential_providers(&self) -> Arc<crate::credproviders::Registry> {
+        self.registry.clone()
     }
 
     pub fn config(&self) -> &ShellConfig {
@@ -113,6 +142,12 @@ impl ShellBridge {
 
     // ---- wiring --------------------------------------------------------------------------------------
 
+    /// Who is told the device's safe area, the phone's rotation and the transient bars (`com.rubisco.Shell.Insets`, 5.8); what the
+    /// shell said before is delivered at once.
+    pub fn attach_insets(&self, sink: Arc<dyn crate::insets::InsetsSink>) {
+        self.insets.set_sink(sink);
+    }
+
     /// The input method service (`Arc<ImeSvc>` or a fake): the keyboard answers into it.
     pub fn attach_ime(&self, ime: Arc<dyn ImeCore>) {
         self.keyboard.set_core(ime);
@@ -126,6 +161,14 @@ impl ShellBridge {
     /// Where prompt answers go ([`CoreAnswers`] over the real services).
     pub fn attach_answers(&self, answers: Arc<dyn PromptCore>) {
         self.prompt.set_core(answers);
+    }
+
+    /// Serves `com.rubisco.Android.Vpn` over `control` (`rbvpn::VpnManager`) and returns what the manager tells the shell
+    /// through (`VpnManager::set_events`).
+    pub fn attach_vpn(&self, control: Arc<dyn rbshell_api::vpn::VpnControl>) -> Arc<dyn rbshell_api::vpn::VpnEvents> {
+        self.vpn.attach(control);
+        self.vpn.set_statusbar(self.statusbar.clone());
+        self.vpn.clone()
     }
 
     pub fn set_privacy_source(&self, s: Arc<dyn PrivacySource>) {
@@ -152,6 +195,18 @@ impl ShellBridge {
     /// D-Bus. `control` is rbserver's own ([`crate::rbam::TaskAppControl`]).
     pub fn export_apps(&self, control: Arc<dyn crate::rbam::AppControl>) {
         self.bus.export(crate::rbam::APPS_PATH, Arc::new(crate::rbam::AppsObject::new(control)));
+    }
+
+    /// Serves `com.rubisco.Android.Pip` (`Expand`, `Close`, `InvokeAction`, `SetBounds`, `SetStashed`): the controls of the picture-in-picture
+    /// window, called by the shell (docs/core/rbshell.md "Picture-in-picture").
+    pub fn export_pip(&self, task: rbsvc_task::TaskService) {
+        let obj = crate::pip::PipObject::new(self.cfg.clone(), self.bus.downgrade(), self.windows.clone(), task);
+        self.bus.export(crate::pip::PIP_PATH, Arc::new(obj));
+    }
+
+    /// The task whose picture-in-picture window has this app id (the `.pip` id or the plain one).
+    pub fn windows_pip_task(&self, app_id: &str) -> Option<i32> {
+        self.windows.pip_task_of(app_id)
     }
 
     // ---- the app grid ---------------------------------------------------------------------------------
@@ -275,6 +330,12 @@ impl ShellTasks for ShellBridge {
     }
     fn recents_changed(&self) {
         self.windows.recents_changed()
+    }
+    fn task_label_changed(&self, task: i32, label: Option<&str>) {
+        self.windows.task_label_changed(task, label)
+    }
+    fn pip_changed(&self, task: i32, pip: Option<&rbshell_api::PipWindow>) {
+        self.windows.pip_changed(task, pip)
     }
 }
 
@@ -408,6 +469,9 @@ impl rbsvc_net::VpnConsentPrompt for ShellBridge {
     fn request_vpn_consent(&self, package: &str, user_id: i32) {
         ShellBridge::request_vpn_consent(self, package, user_id)
     }
+    fn request_vpn_scope_consent(&self, package: &str, user_id: i32) {
+        self.prompt.request_vpn_scope_consent(package, user_id);
+    }
 }
 
 impl PermissionPrompt for ShellBridge {
@@ -448,5 +512,13 @@ impl ShellTasks for TasksTee {
     fn recents_changed(&self) {
         self.first.recents_changed();
         self.second.recents_changed();
+    }
+    fn task_label_changed(&self, task: i32, label: Option<&str>) {
+        self.first.task_label_changed(task, label);
+        self.second.task_label_changed(task, label);
+    }
+    fn pip_changed(&self, task: i32, pip: Option<&rbshell_api::PipWindow>) {
+        self.first.pip_changed(task, pip);
+        self.second.pip_changed(task, pip);
     }
 }

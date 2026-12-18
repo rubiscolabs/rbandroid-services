@@ -233,6 +233,16 @@ impl PackageManager {
             if e.name.starts_with("vmdl") && e.name.ends_with(".tmp") {
                 continue;
             }
+            // `<Name>-Stub` next to a `<Name>` directory holding `*.gz`: a compressed system package. The stub is not the
+            // package; its decompressed copy is scanned from another folder (`rbsvc_pm::stubs`).
+            if kind != PartitionKind::Data {
+                if let Some(base) = e.name.strip_suffix("-Stub") {
+                    let sibling = format!("{folder}/{base}");
+                    if self.host.list_dir(&sibling).iter().any(|x| !x.is_dir && x.name.ends_with(".gz")) {
+                        continue;
+                    }
+                }
+            }
             if kind == PartitionKind::Data && e.name.starts_with("~~") {
                 // /data/app/~~random==/<pkg>-random==/
                 let mut sub = self.host.list_dir(&p);
@@ -375,6 +385,19 @@ impl PackageManager {
         for p in partitions.iter().filter(|p| p.is_system()) {
             system.extend(self.collect_partition(p));
         }
+        // Rubisco policy (docs/GOOGLE.md): packages of the image that another package replaces are not run at all
+        let mut skipped_paths = vec![]; // stay in the parsed-package cache (parsing the image's Play services takes seconds)
+        if !self.cfg.system_policy.skip.is_empty() {
+            let skip = self.cfg.system_policy.skip.clone();
+            let keep = self.cfg.system_policy.replacements.clone();
+            system.retain(|s| {
+                let skipped = s.result.as_ref().is_ok_and(|p| skip.contains(&stored_name(p))) && !keep.iter().any(|k| s.partition.folder == *k);
+                if skipped {
+                    skipped_paths.push(s.path.clone());
+                }
+                !skipped
+            });
+        }
         let data_part = ScanPartition::new(&self.cfg.app_dir.clone(), PartitionKind::Data, false);
         let data = self.collect_partition(&data_part);
         report.scanned = system.len() + data.len();
@@ -383,9 +406,10 @@ impl PackageManager {
         self.cleanup_staging_dirs();
         self.reconcile(&system, &data, &mut report, true);
         // drop cache entries for files that are gone
-        let keep: std::collections::BTreeSet<String> = system.iter().chain(data.iter()).map(|s| s.path.clone()).collect();
+        let keep: std::collections::BTreeSet<String> = system.iter().chain(data.iter()).map(|s| s.path.clone()).chain(skipped_paths).collect();
         self.cache.retain_paths(&keep);
         self.cache.save(self.store.as_mut());
+        self.apply_system_policy();
         // data directories for packages that have none yet (first boot / new user)
         self.prepare_app_data_after_boot();
         // first-boot / post-OTA dexopt
@@ -420,6 +444,30 @@ impl PackageManager {
                 let p = format!("{dir}/{}", e.name);
                 if !live.contains(&p) {
                     let _ = self.host.remove_all(&p);
+                }
+            }
+        }
+    }
+
+    /// Rubisco policy: `uninstall` packages are not installed for any user, `reinstate` ones are (an earlier boot of another mode may have
+    /// uninstalled them; the choice is persisted with the package settings). Only system packages are touched.
+    fn apply_system_policy(&mut self) {
+        let users = self.all_users();
+        let pol = self.cfg.system_policy.clone();
+        for (names, installed) in [(&pol.uninstall, false), (&pol.reinstate, true)] {
+            for n in names {
+                let Some(ps) = self.s.packages.get_mut(n) else { continue };
+                if !ps.is_system() {
+                    continue;
+                }
+                for u in &users {
+                    let st = ps.modify_user_state(*u);
+                    if st.installed != installed {
+                        st.installed = installed;
+                        if !installed {
+                            st.data_exists = false;
+                        }
+                    }
                 }
             }
         }

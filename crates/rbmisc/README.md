@@ -7,7 +7,7 @@ accessibility, autofill, content capture, app widgets, search, launcher apps, wa
 text services, batterystats).
 
 Full description, Host traits, effects, the exact binder methods the adapter must answer, the
-**Deliberately different** list and the **UNVERIFIED** list: `docs/core/rbmisc.md`.
+**Deliberately different** list and the **UNVERIFIED** list: the old design note `docs/core/rbmisc.md` (removed from the tree, in git history; `gen/gen_binder_tables.py` only updates that file if it exists).
 
 * `cargo test -p rbmisc` (345 tests, std only).
 * `gen/gen_binder_tables.py` regenerates `src/binder_data.rs` and the method tables in the doc from the AIDL in `android/src`.

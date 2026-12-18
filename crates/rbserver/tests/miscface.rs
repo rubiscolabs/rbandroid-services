@@ -545,3 +545,95 @@ fn role_manager_holders_and_callbacks() {
     let mut r = rig.call("role", "getBrowserRoleHolder", APP, |p| p.write_i32(0)).map(|r| r).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(r.read_string16().unwrap().as_deref(), Some("org.example.browser"));
 }
+
+#[derive(Default)]
+struct Recorder(Mutex<Vec<(Option<String>, Option<String>)>>);
+
+impl miscface::ClipObserver for Recorder {
+    fn changed(&self, clip: Option<&ClipData>, source: Option<&str>) {
+        self.0.lock().unwrap().push((clip.and_then(|c| c.items.first().and_then(|i| i.text.clone().or(i.uri.as_ref().map(|u| u.to_string())))), source.map(String::from)));
+    }
+}
+
+/// The desktop clipboard bridge's seams (docs/core/desktop-bridges.md section 1): the observer hears what APPS set and clear, a write from the host
+/// is a system write that the observer does not hear, and a reader of a clip with the files provider's URIs is granted them.
+#[test]
+fn clipboard_observer_host_writes_and_uri_grants() {
+    let rig = rig();
+    let rec = Arc::new(Recorder::default());
+    rig.sys.set_clip_observer(rec.clone());
+    let grants = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let g2 = grants.clone();
+    rig.sys.set_clip_grant(Arc::new(move |clip: &ClipData, pkg: &str| {
+        for i in &clip.items {
+            if let Some(u) = &i.uri {
+                g2.lock().unwrap().push((pkg.to_string(), u.to_string()));
+            }
+        }
+    }));
+    let set = |uid: i32, pkg: &str, clip: &ClipData| {
+        rig.call("clipboard", "setPrimaryClip", uid, |p| {
+            write_typed_object(p, Some(clip));
+            p.write_string16(Some(pkg));
+            p.write_string16(None);
+            p.write_i32(0);
+            p.write_i32(0);
+        })
+        .unwrap();
+    };
+    let get = |uid: i32, pkg: &str| -> Option<ClipData> {
+        let mut r = rig
+            .call("clipboard", "getPrimaryClip", uid, |p| {
+                p.write_string16(Some(pkg));
+                p.write_string16(None);
+                p.write_i32(0);
+                p.write_i32(0);
+            })
+            .unwrap();
+        read_typed_object(&mut r).unwrap()
+    };
+    set(APP, "com.example.app", &text_clip("set by an app"));
+    assert_eq!(rec.0.lock().unwrap().last().cloned(), Some((Some("set by an app".to_string()), Some("com.example.app".to_string()))));
+    // a write from the host (another Wayland client copied): readable, not reported to the observer
+    let n = rec.0.lock().unwrap().len();
+    rig.sys.set_clip_from_host(text_clip("copied on Linux")).unwrap();
+    assert_eq!(rec.0.lock().unwrap().len(), n, "the bridge's own write is not an app's clip");
+    assert_eq!(get(APP, "com.example.app").unwrap().items[0].text.as_deref(), Some("copied on Linux"));
+    // a clip with a document URI: the reader is granted it
+    let uri = rbabi_intent::Uri::parse("content://com.rubisco.files.documents/document/documents%3Aa.txt");
+    let c = ClipData::new(ClipDescription::new(Some("f"), &["text/uri-list"]), vec![ClipItem { uri: Some(uri), ..Default::default() }]);
+    rig.sys.set_clip_from_host(c).unwrap();
+    let got = get(APP + 1, "com.example.reader").unwrap();
+    assert!(got.items[0].uri.is_some());
+    assert!(grants.lock().unwrap().iter().any(|g| g.0 == "com.example.reader" && g.1.contains("com.rubisco.files.documents")), "{:?}", grants.lock().unwrap());
+    // clearing
+    rig.call("clipboard", "clearPrimaryClip", APP, |p| {
+        p.write_string16(Some("com.example.app"));
+        p.write_string16(None);
+        p.write_i32(0);
+        p.write_i32(0);
+    })
+    .unwrap();
+    assert_eq!(rec.0.lock().unwrap().last().cloned(), Some((None, Some("com.example.app".to_string()))));
+}
+
+/// Role changes reach the observer that persists `roles.state` (docs/core/desktop-bridges.md section 2).
+#[test]
+fn role_changes_reach_the_observer_and_the_configured_roles_are_seeded() {
+    let rig = rig();
+    let seen = Arc::new(Mutex::new(Vec::<(String, Vec<String>)>::new()));
+    let s2 = seen.clone();
+    rig.sys.set_role_observer(Arc::new(move |role: &str, holders: &[String]| s2.lock().unwrap().push((role.to_string(), holders.to_vec()))));
+    let cb = token();
+    rig.call("role", "addRoleHolderAsUser", SYSTEM, |p| {
+        p.write_string16(Some("android.app.role.SYSTEM_GALLERY"));
+        p.write_string16(Some("org.fossify.gallery"));
+        p.write_i32(0);
+        p.write_i32(0);
+        p.write_i32(1);
+        p.write_strong_binder(Some(&cb));
+    })
+    .unwrap();
+    assert!(seen.lock().unwrap().iter().any(|(r, h)| r == "android.app.role.SYSTEM_GALLERY" && h == &["org.fossify.gallery".to_string()]), "{:?}", seen.lock().unwrap());
+    assert_eq!(rig.sys.role_holders("android.app.role.SYSTEM_GALLERY", 0), ["org.fossify.gallery"]);
+}

@@ -47,7 +47,13 @@ pub const PROMPT_REQUEST_PERMISSIONS: &str = "RequestPermissions";
 pub const PROMPT_REQUEST_INSTALL: &str = "RequestInstall";
 pub const PROMPT_REQUEST_UNINSTALL: &str = "RequestUninstall";
 pub const PROMPT_REQUEST_VPN: &str = "RequestVpn";
+/// `RequestVpnScope(t id, s package, s label, a{sv} options)`: "`label` wants to route your whole device" (NEW, section 3.8).
+pub const PROMPT_REQUEST_VPN_SCOPE: &str = "RequestVpnScope";
 pub const PROMPT_CANCEL: &str = "Cancel";
+/// `RequestBiometric(t id, s package, s label, a{sv} options)`: a `BiometricPrompt` (title, subtitle, description, negative text, ...).
+pub const PROMPT_REQUEST_BIOMETRIC: &str = "RequestBiometric";
+/// `BiometricState(t id, s state, s message)`: what the sensor says while the prompt is up.
+pub const PROMPT_BIOMETRIC_STATE: &str = "BiometricState";
 
 // ---- NEW: status bar and screen (the shell has no D-Bus for them today: docs/core/rbshell.md section 5.7) ------------
 pub const STATUSBAR_PATH: &str = "/com/rubisco/Shell/StatusBar";
@@ -68,6 +74,16 @@ pub const SB_IME: &str = "SetImeWindowStatus";
 pub const SB_NAV: &str = "SetNavBarMode";
 /// `ShowPinningToast(s kind)`: `enter`, `exit` or `escape`.
 pub const SB_PIN_TOAST: &str = "ShowPinningToast";
+
+// ---- NEW: the device's safe area (docs/core/rbshell.md section 5.8) ----------------------------------------------
+pub const INSETS_PATH: &str = "/com/rubisco/Shell/Insets";
+pub const INSETS_IFACE: &str = "com.rubisco.Shell.Insets";
+/// `GetSafeArea() -> a{sv}`: the whole description (keys in `insets.rs`).
+pub const INSETS_GET: &str = "GetSafeArea";
+/// Signals: `SafeAreaChanged(a{sv})` (the whole description again), `Rotation(i degrees)`, `TransientBars(b show, u types)`.
+pub const INSETS_SIG_CHANGED: &str = "SafeAreaChanged";
+pub const INSETS_SIG_ROTATION: &str = "Rotation";
+pub const INSETS_SIG_TRANSIENT: &str = "TransientBars";
 
 pub const SCREEN_PATH: &str = "/com/rubisco/Shell/Screen";
 pub const SCREEN_IFACE: &str = "com.rubisco.Shell.Screen";
@@ -90,6 +106,40 @@ pub const OWN_IME_PATH: &str = "/com/rubisco/Android/Ime";
 pub const OWN_IME_IFACE: &str = "com.rubisco.Android.Ime";
 pub const OWN_PROMPT_PATH: &str = "/com/rubisco/Android/Prompt";
 pub const OWN_PROMPT_IFACE: &str = "com.rubisco.Android.Prompt";
+/// The Android VPNs: list, scope (Android only / whole system), disconnect, kill switch (docs/core/rbshell.md section 3.8).
+pub const OWN_VPN_PATH: &str = "/com/rubisco/Android/Vpn";
+pub const OWN_VPN_IFACE: &str = "com.rubisco.Android.Vpn";
+
+// ---- systemd-resolved (system bus): the tunnel's DNS for a `system`-scope VPN ------------------------------------------
+pub const RESOLVE1_NAME: &str = "org.freedesktop.resolve1";
+pub const RESOLVE1_PATH: &str = "/org/freedesktop/resolve1";
+pub const RESOLVE1_IFACE: &str = "org.freedesktop.resolve1.Manager";
 
 /// The `TextInputPurpose` names of the shell's keyboard.
 pub const PURPOSES: [&str; 6] = ["normal", "number", "phone", "url", "email", "password"];
+
+// ---- NEW: autofill (docs/core/autofill.md section 7 and 8) ---------------------------------------------------------
+/// `Keyboard.SetSuggestions(s app_id, s field, t set_id, a(sssu) items) -> b shown`; signals `SuggestionChosen(s app_id, t set_id, u index)`,
+/// `SuggestionsDismissed(s app_id, t set_id)`; `ClearSuggestions(s app_id, t set_id)`.
+pub const KB_SET_SUGGESTIONS: &str = "SetSuggestions";
+pub const KB_CLEAR_SUGGESTIONS: &str = "ClearSuggestions";
+pub const KB_SIG_SUGGESTION_CHOSEN: &str = "SuggestionChosen";
+pub const KB_SIG_SUGGESTIONS_DISMISSED: &str = "SuggestionsDismissed";
+/// The dialog fallback on `com.rubisco.Shell.Prompt`: `RequestAutofill(t id, s package, s label, a(sssu) items, a{sv} options)`,
+/// `RequestAutofillSave(t id, s package, s label, s provider, u save_type, a(ss) fields, a{sv} options)`,
+/// `RequestAutofillService(t id, s component, s label, a{sv} options)`, `Cancel(t id)`.
+pub const PROMPT_REQUEST_AUTOFILL: &str = "RequestAutofill";
+pub const PROMPT_REQUEST_AUTOFILL_SAVE: &str = "RequestAutofillSave";
+pub const PROMPT_REQUEST_AUTOFILL_SERVICE: &str = "RequestAutofillService";
+pub const PROMPT_REQUEST_CREDENTIAL: &str = "RequestCredential";
+/// What this crate serves for the shell and the settings app: `com.rubisco.Android.Autofill` (`AnswerSuggestion`, `DismissSuggestions`,
+/// `AnswerSave`, `AnswerService`, `GetService`, `SetService`, `ListServices`, `ListProviders`, `AnswerCredential`).
+pub const OWN_AUTOFILL_PATH: &str = "/com/rubisco/Android/Autofill";
+pub const OWN_AUTOFILL_IFACE: &str = "com.rubisco.Android.Autofill";
+/// The Rubisco credential provider registry (`com.rubisco.Autofill`): third-party password managers call `Register`, the registry calls
+/// their `Provider1` object (`Query`, `Fill`, `Save`).
+pub const AUTOFILL_NAME: &str = "com.rubisco.Autofill";
+pub const AUTOFILL_PATH: &str = "/com/rubisco/Autofill";
+pub const AUTOFILL_REGISTRY_IFACE: &str = "com.rubisco.Autofill.Registry1";
+pub const AUTOFILL_PROVIDER_PATH: &str = "/com/rubisco/Autofill/Provider";
+pub const AUTOFILL_PROVIDER_IFACE: &str = "com.rubisco.Autofill.Provider1";

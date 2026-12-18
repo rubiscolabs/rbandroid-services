@@ -213,9 +213,12 @@ fn default_browser_resolves_web_intents() {
     assert_eq!(e.pm.resolve_intent(SYS, &web, None, 0, 0).unwrap().package_name(), Some("com.browser.one"));
     assert!(!e.pm.set_default_browser_package(SYS, Some("com.nobody"), 0).unwrap());
     assert!(e.pm.set_default_browser_package(Caller::new(10999), Some("com.browser.one"), 0).is_err());
-    // non-web intents are not affected
-    let custom = Intent::new(ACTION_VIEW).with_data("http://x/");
-    assert!(e.pm.resolve_intent(SYS, &custom, None, 0, 0).unwrap().is_resolver);
+    // `Intent.isWebIntent` is VIEW + http(s) data (`hasWebURI`): apps start links without BROWSABLE, the default browser applies to them too
+    let plain = Intent::new(ACTION_VIEW).with_category(CATEGORY_DEFAULT).with_data("http://x/");
+    assert_eq!(e.pm.resolve_intent(SYS, &plain, None, 0, 0).unwrap().package_name(), Some("com.browser.one"));
+    // other schemes are not affected
+    let custom = Intent::new(ACTION_VIEW).with_category(CATEGORY_DEFAULT).with_data("ftp://x/");
+    assert!(e.pm.resolve_intent(SYS, &custom, None, 0, 0).map_or(true, |r| r.is_resolver || r.package_name() != Some("com.browser.one")));
 }
 
 #[test]

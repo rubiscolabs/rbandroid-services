@@ -147,6 +147,38 @@ impl DeviceInfo {
         d
     }
 
+    /// A mouse while a window has the pointer capture (`CursorInputMapper` in `MODE_POINTER_RELATIVE`): `SOURCE_MOUSE_RELATIVE`, X / Y are
+    /// movements (range -1..1 as the reader reports them), no display association, same wheel.
+    pub fn mouse_relative(id: DeviceId, name: &str) -> DeviceInfo {
+        let mut d = DeviceInfo::base(id, name, AINPUT_SOURCE_MOUSE_RELATIVE);
+        d.should_smooth_scroll = true;
+        let s = AINPUT_SOURCE_MOUSE_RELATIVE;
+        d.motion_ranges = vec![
+            MotionRange { axis: AMOTION_EVENT_AXIS_X, source: s, min: -1.0, max: 1.0, flat: 0.0, fuzz: 0.0, resolution: 0.0 },
+            MotionRange { axis: AMOTION_EVENT_AXIS_Y, source: s, min: -1.0, max: 1.0, flat: 0.0, fuzz: 0.0, resolution: 0.0 },
+            MotionRange { axis: AMOTION_EVENT_AXIS_PRESSURE, source: s, min: 0.0, max: 1.0, flat: 0.0, fuzz: 0.0, resolution: 0.0 },
+            MotionRange { axis: AMOTION_EVENT_AXIS_VSCROLL, source: s, min: -1.0, max: 1.0, flat: 0.0, fuzz: 0.0, resolution: 0.0 },
+            MotionRange { axis: AMOTION_EVENT_AXIS_HSCROLL, source: s, min: -1.0, max: 1.0, flat: 0.0, fuzz: 0.0, resolution: 0.0 },
+        ];
+        d
+    }
+
+    /// An evdev gamepad as Android lists it: `SOURCE_GAMEPAD | SOURCE_JOYSTICK` (`JoystickInputMapper`): two sticks (X, Y, Z, RZ = -1..1 with a
+    /// dead zone), two triggers (LTRIGGER, RTRIGGER 0..1) and the hat (HAT_X, HAT_Y -1..1). `controller` is the player number (1-based).
+    pub fn gamepad(id: DeviceId, name: &str, controller: i32) -> DeviceInfo {
+        let s = AINPUT_SOURCE_GAMEPAD | AINPUT_SOURCE_JOYSTICK;
+        let mut d = DeviceInfo::base(id, name, s);
+        d.controller_number = controller;
+        d.is_external = true;
+        d.keyboard_type = KEYBOARD_TYPE_NON_ALPHABETIC;
+        let stick = |axis| MotionRange { axis, source: AINPUT_SOURCE_JOYSTICK, min: -1.0, max: 1.0, flat: 0.1, fuzz: 0.0, resolution: 0.0 };
+        let trig = |axis| MotionRange { axis, source: AINPUT_SOURCE_JOYSTICK, min: 0.0, max: 1.0, flat: 0.0, fuzz: 0.0, resolution: 0.0 };
+        let hat = |axis| MotionRange { axis, source: AINPUT_SOURCE_JOYSTICK, min: -1.0, max: 1.0, flat: 0.0, fuzz: 0.0, resolution: 0.0 };
+        // AMOTION_EVENT_AXIS_X Y Z RZ LTRIGGER RTRIGGER HAT_X HAT_Y = 0 1 11 14 17 18 15 16
+        d.motion_ranges = vec![stick(0), stick(1), stick(11), stick(14), trig(17), trig(18), hat(15), hat(16)];
+        d
+    }
+
     /// The always-present virtual keyboard (`VIRTUAL_KEYBOARD_ID`, "Virtual"): the device id given
     /// to injected events.
     pub fn virtual_keyboard() -> DeviceInfo {

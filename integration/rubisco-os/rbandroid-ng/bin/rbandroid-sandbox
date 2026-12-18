@@ -1,0 +1,67 @@
+#!/bin/bash
+# rbandroid-sandbox: runs OUR Android (rbinit -> real zygote + rbsm + rbserver + rbinstalld + rbgralloc) as a private ROOTLESS sandbox of the
+# desktop user, in the foreground, until it is stopped (systemctl --user stop, or Ctrl-C). The phone's counterpart of tools/host/rbandroid-show.sh
+# (docs/NATIVE.md, docs/INTEGRATION.md 3). It is the ExecStart of rbandroid-ng.service; tools/phone/start.sh runs it under systemd-run.
+#
+# Layout (RBNG_BASE, default the directory above this script's):
+#   bin/{rbnative,rbinit,rbservicemanager (= rbgralloc-sm),rbserver,rbinstalld,rbpm-install,rbtest,rbgralloc-hal}   static aarch64 musl programs
+#   lib/{libashmem_memfd.so,libnative_shim.so,mapper.rubisco.so}                                                     bionic
+#   mesa/vendor/lib64/hw/vulkan.freedreno.so                                                                         turnip
+#   rootfs/{rootdir,system,system_ext,product,vendor,apex,system_dlkm}                                               tools/android/slim-list.py
+#   meta/classpaths.env     RBNG_APKS (default apks/): *.apk installed on request through the command file
+# State: RBNG_DATA (default $RBNG_BASE/data = Android's /data: survives restarts), RBNG_RUN ($XDG_RUNTIME_DIR/rbandroid-ng: run dir, command file, log).
+#
+# Environment: RBNG_DISPLAY (logical WxH@dpi-per-logical-pixel; default 432x936@160: the compositor's scale 2.5 makes Android 1080x2340 at 400 dpi, as
+# Waydroid's was), RBNG_GFX (vulkan | software), RBNG_PREFIX (app id prefix: `waydroid.` keeps the shell, rbcomposite and rbdev as they are),
+# RBNG_SF_STATS=1 (frame statistics lines), RBNG_WAYLAND (socket path; default the newest $XDG_RUNTIME_DIR/wayland-N), RBNG_NET (pasta | none), RBNG_VERBOSE=1.
+set -eu
+base=${RBNG_BASE:-$(cd "$(dirname "$0")/.." && pwd)}
+rt=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+run=${RBNG_RUN:-$rt/rbandroid-ng}
+data=${RBNG_DATA:-$base/data}
+display=${RBNG_DISPLAY:-432x936@160}
+gfx=${RBNG_GFX:-vulkan}
+prefix=${RBNG_PREFIX:-waydroid.}
+net=${RBNG_NET:-pasta}
+sock=${RBNG_WAYLAND:-}
+if [ -z "$sock" ]; then
+	for s in $(ls -1t "$rt"/wayland-[0-9]* 2>/dev/null | grep -v '\.lock$'); do [ -S "$s" ] && { sock=$s; break; }; done
+fi
+[ -S "$sock" ] || { echo "rbandroid-sandbox: no Wayland socket (RBNG_WAYLAND=...): the compositor is not running" >&2; exit 2; }
+for f in bin/rbnative bin/rbinit bin/rbservicemanager bin/rbserver bin/rbinstalld bin/rbpm-install bin/rbtest bin/rbgralloc-hal lib/mapper.rubisco.so lib/libashmem_memfd.so \
+	lib/libnative_shim.so meta/classpaths.env rootfs/rootdir rootfs/system rootfs/apex; do
+	[ -e "$base/$f" ] || { echo "rbandroid-sandbox: $base/$f missing (tools/phone/deploy.sh)" >&2; exit 2; }
+done
+apks=${RBNG_APKS:-$base/apks}
+mkdir -p "$run/out" "$data" "$apks"
+: > "$run/out/cmd"
+exec 9>"$run/lock"; flock -n 9 || { echo "rbandroid-sandbox: already running ($run/lock)" >&2; exit 3; }
+
+gfxargs=(--gfx "$gfx"); add=()
+if [ "$gfx" = vulkan ]; then
+	[ -f "$base/mesa/vendor/lib64/hw/vulkan.freedreno.so" ] || { echo "rbandroid-sandbox: no turnip (mesa/vendor/lib64/hw/vulkan.freedreno.so)" >&2; exit 2; }
+	gfxargs+=(--vulkan-hal freedreno --vendor-overlay /rbs/vendor-mesa); add+=(--add "$base/mesa/vendor:/rbs/vendor-mesa")
+fi
+netarg=(--net none); initnet=(); [ "$net" = pasta ] && { netarg=(--net pasta); initnet=(--net); }
+# the phone's safe area for Android apps (status bar over the notch, gesture handle, corners, back-swipe edges; docs/core/rbshell.md 5.8): `phone` = the OnePlus 6T's
+# numbers of rubisco-de-oneplus6t.conf; RBNG_INSETS=shell reads the shell's own (RBC_SAFE_AREA / Insets object), desktop = none
+insets=${RBNG_INSETS:-phone}
+rbargs=(--rbserver-arg --wayland --rbserver-arg --display --rbserver-arg "$display" --rbserver-arg --confirm --rbserver-arg accept --rbserver-arg --insets-profile --rbserver-arg "$insets")
+[ "${RBNG_VERBOSE:-0}" = 1 ] || rbargs+=(--rbserver-arg --quiet)
+envargs=(); [ "${RBNG_SF_STATS:-0}" = 1 ] && envargs+=(--env RB_SF_STATS=1)
+# RBNG_ANDROID_ENV="NAME=value NAME2=value2": extra environment of every Android process (rbinit's RBENV_ passthrough), e.g. MESA_SHADER_CACHE_DIR=/data/mesa-cache
+for kv in ${RBNG_ANDROID_ENV:-}; do envargs+=(--env "RBENV_$kv"); done   # SFSTAT commit/present lines in the log (frame times)
+echo "rbandroid-sandbox: $(date +%T) wayland=$sock display=$display gfx=$gfx net=$net data=$data"
+# rbnative = tools/host/run-native.sh without the cargo wrapper (docs/NATIVE.md): user namespace with the subuid map, overlays over rootfs, private binderfs.
+exec "$base/bin/rbnative" --name phone --dir "$run/native" --rootfs "$base/rootfs" --timeout 0 --gpu "${netarg[@]}" \
+	--data-dir "$data" --out-dir "$run/out" --wayland "$sock" \
+	--env RB_APP_ID_PREFIX="$prefix" "${envargs[@]}" \
+	--add "$base/bin/rbservicemanager:/rbs/rbservicemanager" --add "$base/bin/rbserver:/rbs/rbserver" --add "$base/bin/rbinstalld:/rbs/rbinstalld" \
+	--add "$base/bin/rbpm-install:/rbs/rbpm-install" --add "$base/bin/rbtest:/rbs/rbtest" \
+	--add "$base/bin/rbgralloc-hal:/rbs/rbgralloc-hal" --add "$base/lib/mapper.rubisco.so:/rbs/mapper.rubisco.so" \
+	--add "$base/lib/libashmem_memfd.so:/rbs/libashmem_memfd.so" --add "$base/lib/libnative_shim.so:/rbs/libnative_shim.so" \
+	--add "$base/meta/classpaths.env:/rbs/classpaths.env" --add "$apks:/rbs/ext" "${add[@]}" \
+	-- "$base/bin/rbinit" boot --stage 9 --root-src /mnt/data --data /mnt/data2 --classpaths-env /rbs/classpaths.env \
+	--rbservicemanager /rbs/rbservicemanager --rbserver /rbs/rbserver --keep 0 --ashmem-shim /rbs/libashmem_memfd.so --native-shim /rbs/libnative_shim.so \
+	"${initnet[@]}" --rbinstalld /rbs/rbinstalld --rbpm-install /rbs/rbpm-install --rbtest /rbs/rbtest \
+	--rbserver-arg --bg-allow --rbserver-arg com.rubisco.test.hello "${gfxargs[@]}" "${rbargs[@]}"

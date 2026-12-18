@@ -5,7 +5,7 @@ code, no binder, no threads, no clock, no file system: the world is reached thro
 `PackageSource` (APK parsing; production: `apk::RbapkSource` over `crates/rbapk`) and `Store` (`packages.json`,
 `packages.list`, `sessions.json`, `package_cache.json`; `FileStore` / `MemStore`). The adapter-facing spec (Host
 effects, every `IPackageManager` / `IPackageInstaller` / `IPackageInstallerSession` method with its transaction code and
-the rbpm entry point) is `docs/core/rbpm.md`. Dependencies: `rbapk` only (JSON is hand written, `json.rs`).
+the rbpm entry point) is the old design note `docs/core/rbpm.md` (removed from the tree, in git history). Dependencies: `rbapk` only (JSON is hand written, `json.rs`).
 
 Design choice (CORE_DESIGN item 4): effects are **method calls on `Host`**, not a returned `Vec<Effect>`. An install is a
 transaction whose later steps depend on the result of earlier effects (rename, native-library extraction, dexopt can

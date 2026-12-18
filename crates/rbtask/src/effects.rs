@@ -72,6 +72,9 @@ pub enum Effect {
         finishing: bool,
         user_leaving: bool,
         pause_immediately: bool,
+        /// `PauseActivityItem.mAutoEnteringPip`: the activity is pausing because it auto-enters picture-in-picture, so the
+        /// client sets `isInPictureInPictureMode()` before `onPause` (`ActivityThread.handlePauseActivity`).
+        auto_entering_pip: bool,
     },
     /// `StopActivityItem`.
     Stop { app: AppThread, token: ActivityToken },
@@ -103,6 +106,11 @@ pub enum Effect {
     },
     /// `TopResumedActivityChangeItem(token, onTop)`.
     TopResumedChange { app: AppThread, token: ActivityToken, on_top: bool },
+    /// `EnterPipRequestedItem`: the system asks the activity to enter picture-in-picture
+    /// (`ActivityClientController.requestPictureInPictureMode`); the client calls `onPictureInPictureRequested()`.
+    EnterPipRequested { app: AppThread, token: ActivityToken },
+    /// `PipStateTransactionItem(token, PictureInPictureUiState)`: `Activity.onPictureInPictureUiStateChanged`.
+    PipUiState { app: AppThread, token: ActivityToken, stashed: bool, transitioning_to_pip: bool },
     /// `IRequestFinishCallback.requestFinish()` (default `onBackPressed`): the client finishes the
     /// activity itself, which comes back as `finish_activity`.
     RequestFinish { token: ActivityToken },
@@ -110,6 +118,10 @@ pub enum Effect {
     // ---- window manager (rbwm: `AppWindowToken` / `ActivityRecord` windows) ----
     /// A record joined the hierarchy (`addAppToken`/`new ActivityRecord`).
     ActivityAdded { token: ActivityToken, task: TaskId, component: ComponentName },
+    /// The activity needs a starting window (splash screen) until its first window has drawn (`ActivityRecord.showStartingWindow` with
+    /// `STARTING_WINDOW_TYPE_SPLASH_SCREEN`): it opens a task (`new_task`) and/or its process is not running yet (`!process_running`).
+    /// Always right after `ActivityAdded` of the same token.
+    StartingWindow { token: ActivityToken, task: TaskId, new_task: bool, process_running: bool },
     /// A record left the hierarchy for good (`removeAppToken`).
     ActivityRemoved { token: ActivityToken, task: TaskId },
     /// A record moved to another task (`ActivityRecord.reparent`, task affinity): move its windows.
@@ -136,6 +148,19 @@ pub enum Effect {
     TaskChanged { task: TaskId },
     /// The recents list changed (`mTaskNotificationController.notifyTaskListUpdated`).
     RecentsChanged,
+
+    // ---- picture-in-picture (the shell draws the PiP window; see `docs/core/rbtask.md` "Picture-in-picture") ----
+    /// The task's window is now (`pinned`) or no longer the picture-in-picture window (`RootWindowContainer.notifyActivityPipModeChanged`,
+    /// the windowing mode of the task became / stopped being `WINDOWING_MODE_PINNED`). `TaskManager::task_bounds`-like data
+    /// comes from `pip_info(task)`.
+    PipModeChanged { task: TaskId, pinned: bool },
+    /// The PiP params (aspect ratio, actions, title...) or the bounds of the pinned task changed
+    /// (`Task.onPictureInPictureParamsChanged` -> `dispatchTaskInfoChangedIfNeeded(force)`).
+    PipParamsChanged { task: TaskId },
+    /// `ITaskStackListener.onActivityPinned(packageName, userId, taskId, rootTaskId)`.
+    ActivityPinned { task: TaskId, package: String, user_id: UserId },
+    /// `ITaskStackListener.onActivityUnpinned()`.
+    ActivityUnpinned,
 }
 
 /// The host side of the seam: the adapter implements this and calls
@@ -160,6 +185,12 @@ impl Host for RecordingHost {
 /// the permission service.
 pub trait Policy: Send + Sync {
     fn check_permission(&self, permission: &str, pid: Pid, uid: Uid) -> bool;
+
+    /// `ActivityRecord.checkEnterPictureInPictureAppOpsState`: `AppOpsManager.OP_PICTURE_IN_PICTURE` is `MODE_ALLOWED`
+    /// for the package (the default mode of the op is allowed).
+    fn check_pip_app_op(&self, _uid: Uid, _package: &str) -> bool {
+        true
+    }
 }
 
 /// Grants every permission except `START_ANY_ACTIVITY` (default), so the `exported` /

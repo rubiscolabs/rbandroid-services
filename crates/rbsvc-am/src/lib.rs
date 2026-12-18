@@ -13,6 +13,7 @@
 //! Spec and method table: `docs/svc/am.md`.
 
 pub mod boot;
+pub mod compat;
 pub mod convert;
 pub mod core;
 pub mod fakes;

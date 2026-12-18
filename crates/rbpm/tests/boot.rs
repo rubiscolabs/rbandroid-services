@@ -311,6 +311,23 @@ fn scan_partition_registers_one_folder() {
 }
 
 #[test]
+fn a_stub_with_a_compressed_sibling_is_not_scanned_but_a_plain_stub_is() {
+    // `<Name>-Stub` next to `<Name>/<file>.gz`: the decompressed copy (another folder) is the package, the stub is skipped
+    let mut e = TestEnv::new();
+    e.boot();
+    e.fs.put_apk("/product/app/WebViewGoogle-Stub/WebViewGoogle-Stub.apk", &p("com.google.android.webview").build(), 1_000);
+    e.fs.put_file("/product/app/WebViewGoogle/WebViewGoogle.apk.gz", 10, 1_000);
+    // a `-Stub` directory with no compressed sibling is an ordinary package directory
+    e.fs.put_apk("/product/app/Other-Stub/Other-Stub.apk", &p("com.example.other").build(), 1_000);
+    let r = e.pm.scan_partition(&ScanPartition::new("/product/app", PartitionKind::Product, false));
+    assert_eq!(r.registered, vec!["com.example.other"]);
+    // the decompressed copy, scanned from where `rbsvc_pm::stubs` puts it
+    e.fs.put_apk("/data/system/stubs/1/WebViewGoogle/WebViewGoogle.apk", &p("com.google.android.webview").build(), 1_000);
+    let r = e.pm.scan_partition(&ScanPartition::new("/data/system/stubs/1", PartitionKind::Product, false));
+    assert_eq!(r.registered, vec!["com.google.android.webview"]);
+}
+
+#[test]
 fn packages_list_is_written() {
     let mut e = TestEnv::new();
     e.boot();

@@ -135,6 +135,16 @@ pub struct Config {
     /// `VsyncConfig::kEarlyLatchMaxThreshold`.
     pub early_latch_max_threshold_ns: i64,
     pub max_vsync_tokens: usize,
+    /// A window's own BLAST layer (an app's `ViewRootImpl` buffers, not a `SurfaceView`'s) is NEVER scaled to its destination frame: SurfaceFlinger
+    /// would stretch an old-size buffer over the new frame while a window is being resized; a desktop shows it 1:1 at the top left, cropped to the
+    /// frame (the compositor fills what the buffer does not cover with the window's background).
+    pub unscaled_window_layers: bool,
+}
+
+/// A window's own BLAST layer: `VRI[title]#n(BLAST Consumer)n`. `SurfaceView` (and other) BLAST layers are scaled by SurfaceFlinger as always
+/// (a video is not the size of its view).
+pub fn is_window_blast_layer(name: &str) -> bool {
+    name.contains("(BLAST Consumer)") && !name.contains("SurfaceView") && !name.contains("Background for")
 }
 
 impl Default for Config {
@@ -149,6 +159,7 @@ impl Default for Config {
             max_layers: 4096,
             early_latch_max_threshold_ns: 100_000_000,
             max_vsync_tokens: 500,
+            unscaled_window_layers: false,
         }
     }
 }
@@ -442,6 +453,8 @@ pub struct Core {
     boot_finished: bool,
     /// listeners that got callbacks even though no layer was involved, waiting for the next flush
     empty_callbacks: Vec<CallbackEntry>,
+    /// `RB_SF_TRACE_TREE`: the per-task coverage of the previous commit (to flag the commit that empties a task)
+    traced_cover: BTreeMap<i32, usize>,
 }
 
 impl Core {
@@ -489,6 +502,7 @@ impl Core {
             vsync_enabled: false,
             boot_finished: false,
             empty_callbacks: vec![],
+            traced_cover: BTreeMap::new(),
         }
     }
 
@@ -1372,6 +1386,9 @@ impl Core {
         // awaiting entries created by a null buffer were stamped with the next commit id
         // snapshots
         let (snaps, z) = self.compute_snapshots();
+        if trace_tree_on() {
+            self.trace_tree(commit_id, now, &snaps, &latched);
+        }
         let mut changed: Vec<LayerSnapshot> = vec![];
         for (id, s) in &snaps {
             let dirty = self.layers.get(id).map(|l| l.dirty).unwrap_or(false);
@@ -1439,6 +1456,36 @@ impl Core {
             }
         }
         self.flush_empty(now);
+    }
+
+    /// `RB_SF_TRACE_TREE=1`: the whole layer tree of a task as one line per commit (`SFTREE`), and `SFGAP` when the commit leaves a task that
+    /// showed something with nothing to show (the window would be see-through on the desktop for that frame).
+    fn trace_tree(&mut self, commit_id: u64, now: i64, snaps: &BTreeMap<LayerId, LayerSnapshot>, latched: &[(LayerId, u64, u64)]) {
+        let cover = task_coverage(snaps.values());
+        let mut tasks: BTreeSet<i32> = snaps.values().map(|s| s.task_id).filter(|t| *t >= 0).collect();
+        tasks.extend(self.traced_cover.keys().copied());
+        for t in tasks {
+            let mut line = format!("SFTREE commit {commit_id} t={}us task {t}:", now / 1000);
+            for s in snaps.values().filter(|s| s.task_id == t && s.kind != LayerKind::Container) {
+                line.push_str(&format!(
+                    " [{} '{}' p={} {}{} a={:.2}{}{}]",
+                    s.layer_id,
+                    s.name,
+                    s.parent.unwrap_or(0),
+                    if s.visible { "V" } else { "h" },
+                    if s.buffer.is_some() { "B" } else { "-" },
+                    s.alpha,
+                    s.buffer.as_ref().map(|b| format!(" f{}", b.frame_number)).unwrap_or_default(),
+                    if latched.iter().any(|(l, _, _)| *l == s.layer_id) { " latched" } else { "" },
+                ));
+            }
+            let (before, after) = (self.traced_cover.get(&t).copied().unwrap_or(0), cover.get(&t).copied().unwrap_or(0));
+            if before > 0 && after == 0 {
+                line.push_str(" SFGAP: the task has no visible buffered layer");
+            }
+            eprintln!("{line}");
+        }
+        self.traced_cover = cover;
     }
 
     fn has_pending_handles(&self) -> bool {
@@ -1936,6 +1983,10 @@ impl Core {
             // RequestedLayerState::getTransform with a destination frame
             let (dl, dt) = (dest.left.max(0) as f32, dest.top.max(0) as f32);
             if let Some(cur) = &l.current {
+                if self.cfg.unscaled_window_layers && is_window_blast_layer(&l.name) {
+                    // 1:1 at the frame's top left (cropped to the frame in `visit`)
+                    return Transform2D { tx: dl, ty: dt, ..Transform2D::IDENTITY };
+                }
                 let (mut bw, mut bh) = (cur.buffer.width as f32, cur.buffer.height as f32);
                 if s.buffer_transform & 4 != 0 {
                     std::mem::swap(&mut bw, &mut bh);
@@ -2001,6 +2052,15 @@ impl Core {
             let alpha = ctx.alpha * l.alpha().max(0.0);
             let world = ctx.transform.compose(&core.local_transform(l));
             let mut clip = ctx.clip;
+            // an unscaled window layer shows only what is inside its destination frame
+            let dest = l.state.destination_frame;
+            if core.cfg.unscaled_window_layers && l.current.is_some() && !dest.is_empty() && l.state.flags & layer_flags::E_IGNORE_DESTINATION_FRAME == 0 && is_window_blast_layer(&l.name) {
+                let c = ctx.transform.bounds_of(FloatRect { left: dest.left as f32, top: dest.top as f32, right: dest.right as f32, bottom: dest.bottom as f32 });
+                clip = Some(match clip {
+                    None => c,
+                    Some(p) => FloatRect { left: p.left.max(c.left), top: p.top.max(c.top), right: p.right.min(c.right), bottom: p.bottom.min(c.bottom) },
+                });
+            }
             let crop = l.state.crop;
             if crop.is_valid() && !(crop.right == crop.left && crop.bottom == crop.top && crop.right == 0.0 && false) {
                 let c = world.bounds_of(crop);
@@ -2154,6 +2214,11 @@ impl Core {
     }
 
     /// Snapshot of the stack as of the last commit (for screenshots, tests, dumps).
+    /// Per task id the number of layers that show a buffer as of the last commit ([`task_coverage`]); 0 = an empty window.
+    pub fn task_coverage(&self) -> BTreeMap<i32, usize> {
+        task_coverage(self.last_snapshots.values())
+    }
+
     pub fn snapshot(&self, id: LayerId) -> Option<&LayerSnapshot> {
         self.last_snapshots.get(&id)
     }
@@ -2200,6 +2265,24 @@ impl Core {
     pub fn screen_capture_unsupported(&mut self, listener: ListenerKey) {
         self.client_fx.push(ClientEffect::ScreenCaptureFailed { listener, status: Error::InvalidOperation.status() });
     }
+}
+
+/// `RB_SF_TRACE_TREE=1` (or any value but 0): `SFTREE` / `SFGAP` lines per commit on stderr (docs/core/rbsf.md "Tracing a see-through window").
+fn trace_tree_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RB_SF_TRACE_TREE").is_some_and(|v| v != "0"))
+}
+
+/// Per task id: how many layers show a buffer (visible, own buffer). A task with 0 is empty on the screen; the invariant of a window
+/// manager that replaces an activity's window is that no commit takes a task from `> 0` to `0` (test: `no_empty_frame_on_activity_replacement`).
+pub fn task_coverage<'a>(snaps: impl IntoIterator<Item = &'a LayerSnapshot>) -> BTreeMap<i32, usize> {
+    let mut m = BTreeMap::new();
+    for s in snaps {
+        if s.task_id >= 0 && s.visible && s.buffer.is_some() && s.kind == LayerKind::BufferState {
+            *m.entry(s.task_id).or_insert(0) += 1;
+        }
+    }
+    m
 }
 
 #[derive(Clone, Debug)]

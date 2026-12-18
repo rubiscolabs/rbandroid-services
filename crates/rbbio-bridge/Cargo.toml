@@ -1,0 +1,15 @@
+[package]
+name = "rbbio-bridge"
+description = "rbbio-vendor-bridge: an AIDL client of android.hardware.biometrics.fingerprint.IFingerprint (Google's Goodix HAL on the Pixel 9a) over rbbinder, serving rbbio's vendor JSON protocol."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rbbinder = { path = "../rbbinder" }
+serde_json = "1"
+
+[[bin]]
+name = "rbbio-vendor-bridge"
+path = "src/bin/rbbio-vendor-bridge.rs"

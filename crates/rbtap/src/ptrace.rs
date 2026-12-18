@@ -15,6 +15,16 @@
 //! instruction) and use `PTRACE_GET_SYSCALL_INFO` (Linux 5.3+) to read syscall numbers and
 //! arguments portably.
 
+// errno of the calling thread (bionic: __errno, glibc: __errno_location): rbtrace also runs on Android (tools/oracle/ref-root.sh)
+#[cfg(target_os = "android")]
+unsafe fn errno_ptr() -> *mut i32 {
+    unsafe { libc::__errno() }
+}
+#[cfg(not(target_os = "android"))]
+unsafe fn errno_ptr() -> *mut i32 {
+    unsafe { libc::__errno_location() }
+}
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
@@ -71,9 +81,9 @@ extern "C" fn on_signal(_: i32) {
 fn ptrace(req: u32, tid: i32, addr: usize, data: usize) -> io::Result<i64> {
     // SAFETY: ptrace(2) with integer-valued arguments; PEEK-style requests are not used.
     unsafe {
-        *libc::__errno_location() = 0;
+        *errno_ptr() = 0;
         let r = libc::ptrace(req as _, tid, addr as *mut c_void, data as *mut c_void);
-        if r == -1 && *libc::__errno_location() != 0 {
+        if r == -1 && *errno_ptr() != 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(r)

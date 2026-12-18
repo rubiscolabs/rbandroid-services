@@ -560,7 +560,10 @@ impl PackageManager {
         }
         match self.s.packages.get(&self.resolve_internal_name(package)) {
             Some(ps) if ps.pkg.is_some() && !self.should_filter_application(caller, Some(ps), caller.user_id()) => {
-                if cert_type == 1 { ps.signing.has_sha256_certificate(certificate) } else { ps.signing.has_certificate(certificate) }
+                // restricted signature spoofing (docs/GOOGLE.md 3): the same certificate `getPackageInfo` reports
+                let spoofed = ps.pkg.as_ref().and_then(|pkg| self.reported_signing(ps, pkg));
+                let signing = spoofed.as_ref().unwrap_or(&ps.signing);
+                if cert_type == 1 { signing.has_sha256_certificate(certificate) } else { signing.has_certificate(certificate) }
             }
             _ => false,
         }
@@ -679,10 +682,19 @@ impl PackageManager {
         self.host.system_features().iter().any(|f| f.name.as_deref() == Some(name) && f.version >= version)
     }
 
-    /// `getSystemAvailableFeatures()` (always includes a `reqGlEsVersion` entry in Android; the host supplies it).
+    /// `getSystemAvailableFeatures()` (always includes a `reqGlEsVersion` entry in Android; the host supplies it). That entry has NO name and is the LAST
+    /// one, as `PackageManagerService` appends it after the named features: Google Play services puts the array in a `TreeSet` whose comparator is
+    /// `name == null ? (other.name == null ? 0 : -1) : name.compareTo(other.name)`, which throws `NullPointerException: rhs == null` (and kills
+    /// `InitConfigOperation` / the phenotype registration of `com.google.android.gms.core`) when a named feature is inserted after the nameless one.
     pub fn get_system_available_features(&self) -> Vec<FeatureInfo> {
+        use std::cmp::Ordering;
         let mut f = self.host.system_features();
-        f.sort_by(|a, b| a.name.cmp(&b.name));
+        f.sort_by(|a, b| match (&a.name, &b.name) {
+            (Some(x), Some(y)) => x.cmp(y),
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(_), None) => Ordering::Less,
+        });
         f
     }
 

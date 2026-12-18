@@ -82,6 +82,22 @@ impl AppTokenInfo {
     }
 }
 
+/// Why a starting window (splash screen) went away.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StartingRemoval {
+    /// The activity's first window drew (`ActivityRecord.onFirstWindowDrawn` -> `removeStartingWindow`): the real picture has replaced
+    /// the splash. The adapter must show it before the splash goes (no empty frame in between).
+    Drawn,
+    /// The activity was destroyed / finished, or its task went away (a process that died on its way up takes its activity with it).
+    Destroyed,
+    /// Nothing drew for [`STARTING_WINDOW_TIMEOUT_MS`]: a safety net for a launch that is stuck for good (the real system ANRs it).
+    TimedOut,
+}
+
+/// How long a starting window may wait for the first real frame before it is dropped anyway. The real rule has no timer: the splash
+/// stays until the activity draws or dies (a cold start of several seconds, Luanti, is normal), so this is long.
+pub const STARTING_WINDOW_TIMEOUT_MS: i64 = 60_000;
+
 /// Arguments of `IWindowSession.addToDisplayAsUser`.
 #[derive(Clone, Debug)]
 pub struct AddWindowRequest {

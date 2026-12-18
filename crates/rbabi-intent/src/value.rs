@@ -92,6 +92,30 @@ pub enum Payload {
     /// A class whose whole parcel form is one strong binder (`PendingIntent`,
     /// `IntentSender`, `Messenger`, `ResultReceiver`, `RemoteCallback`).
     Binder(Option<BinderRef>),
+    /// Plain words, then one strong binder at the end (`AssistStructure`: task, component, flag, channel). Write only: a
+    /// reader cannot know where the words end, so decoding keeps such a class opaque (`rbsvc-autofill` writes these).
+    BytesThenBinder(Vec<u8>, Option<BinderRef>),
+    /// An app-defined class (androidx.test's `ParcelableIBinder`, any Parcelable that holds a binder or fd) that we cannot interpret but must
+    /// forward: its bytes WITH their object table, kept in a parcel of their own and re-emitted with `Parcel::appendFrom` semantics (the
+    /// binder objects are translated again by the driver on the way out). Oracle workflow 4: every CTS runner died on
+    /// `sendBroadcast` of an Intent whose extras held such a class.
+    Slice(ParcelBox),
+}
+
+/// A parcel kept as a value (see [`Payload::Slice`]); equality is identity.
+#[derive(Clone)]
+pub struct ParcelBox(pub std::sync::Arc<Parcel>);
+
+impl std::fmt::Debug for ParcelBox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ParcelBox({} bytes, {} object(s))", self.0.data_size(), self.0.object_count())
+    }
+}
+
+impl PartialEq for ParcelBox {
+    fn eq(&self, o: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &o.0)
+    }
 }
 
 /// A Parcelable the Bundle carries: its class name and its data, uninterpreted.
@@ -161,6 +185,13 @@ impl ParcelableValue {
         match &self.payload {
             Payload::Bytes(b) => p.write_bytes_padded(b),
             Payload::Binder(b) => p.write_strong_binder(b.as_ref().map(|b| &b.0)),
+            Payload::BytesThenBinder(b, binder) => {
+                p.write_bytes_padded(b);
+                p.write_strong_binder(binder.as_ref().map(|b| &b.0));
+            }
+            Payload::Slice(b) => {
+                let _ = p.append_from(&b.0, 0, b.0.data_size());
+            }
         }
     }
 }
@@ -286,8 +317,8 @@ impl Value {
     pub fn contains_binder(&self) -> bool {
         match self {
             Value::IBinder(_) => true,
-            Value::Parcelable(ParcelableValue { payload: Payload::Binder(_), .. }) => true,
-            Value::ParcelableArray(v) => v.iter().flatten().any(|p| matches!(p.payload, Payload::Binder(_))),
+            Value::Parcelable(ParcelableValue { payload: Payload::Binder(_) | Payload::BytesThenBinder(..) | Payload::Slice(_), .. }) => true,
+            Value::ParcelableArray(v) => v.iter().flatten().any(|p| matches!(p.payload, Payload::Binder(_) | Payload::BytesThenBinder(..) | Payload::Slice(_))),
             Value::Map(m) => m.iter().any(|(k, v)| k.contains_binder() || v.contains_binder()),
             Value::List(v) | Value::ObjectArray(v) => v.iter().any(Value::contains_binder),
             Value::SparseArray(v) => v.iter().any(|(_, v)| v.contains_binder()),
@@ -516,11 +547,13 @@ impl Value {
                                 let pos = p.data_position();
                                 let bytes = read_raw(p, end.saturating_sub(pos))?;
                                 if may_contain_binder_objects(&bytes) {
-                                    return Err(AbiError::unsupported(format!(
-                                        "parcelable {name} holds binder/fd objects and is not a registered single-binder class: cannot carry it as bytes"
-                                    )));
+                                    // keep the bytes together with their binder/fd objects (see Payload::Slice)
+                                    let mut snap = Parcel::new();
+                                    snap.append_from(p, pos, bytes.len()).map_err(|st| AbiError::bad(format!("cannot copy parcelable {name}: status {st}")))?;
+                                    Payload::Slice(ParcelBox(std::sync::Arc::new(snap)))
+                                } else {
+                                    Payload::Bytes(bytes)
                                 }
-                                Payload::Bytes(bytes)
                             }
                         };
                         Value::Parcelable(ParcelableValue { class_name: name, payload })

@@ -26,8 +26,10 @@ use crate::presenter::Presenter;
 
 pub(crate) enum Cmd {
     Effect(HostEffect),
+    Data(crate::data::DataCmd),
     WindowChanged(i32),
     IdleInhibit(i32, bool),
+    PointerCapture(i32, bool),
     Barrier(Sender<()>),
     Shutdown,
 }
@@ -46,7 +48,7 @@ impl Waker {
         // SAFETY: fresh descriptor.
         Ok(Waker { fd: unsafe { OwnedFd::from_raw_fd(fd) } })
     }
-    fn wake(&self) {
+    pub(crate) fn wake(&self) {
         let one = 1u64;
         // SAFETY: writing 8 bytes to our eventfd; a full counter (EAGAIN) means a wakeup is pending anyway.
         unsafe { libc::write(self.fd.as_raw_fd(), (&one as *const u64).cast(), 8) };
@@ -107,6 +109,7 @@ fn u8_to_status(v: u8) -> Status {
 struct Shared {
     status: AtomicU8,
     stats: Mutex<Stats>,
+    caps: Mutex<crate::data::DataCaps>,
 }
 
 /// Control of the running dispatch thread. Dropping it stops the thread.
@@ -117,12 +120,53 @@ pub struct Handle {
     join: Mutex<Option<JoinHandle<()>>>,
 }
 
+
+/// The clipboard and drag-and-drop controls of a running dispatch thread ([`Handle::data`]).
+#[derive(Clone)]
+pub struct DataHandle {
+    tx: Sender<Cmd>,
+    waker: Arc<Waker>,
+    shared: Arc<Shared>,
+}
+
+impl DataHandle {
+    fn send(&self, c: Cmd) {
+        let _ = self.tx.send(c);
+        self.waker.wake();
+    }
+
+    /// What the clipboard / drag and drop bridge can use (valid once the compositor is up; `DataMode::None` before).
+    pub fn data_caps(&self) -> crate::data::DataCaps {
+        *self.shared.caps.lock().unwrap()
+    }
+
+    /// Makes `source` the selection (`token` names it in `DataSink::source_cancelled`; every offer carries the marker type of that token).
+    pub fn set_selection(&self, sel: crate::data::Selection, token: u64, source: Arc<dyn crate::data::DataSource>) {
+        self.send(Cmd::Data(crate::data::DataCmd::Set { sel, token, source }));
+    }
+
+    /// Clears the selection if it is ours.
+    pub fn clear_selection(&self, sel: crate::data::Selection) {
+        self.send(Cmd::Data(crate::data::DataCmd::Clear(sel)));
+    }
+
+    /// Reads `mime` of the offer `oid` (`OfferInfo::oid`) from the calling thread: at most `max` bytes, within `timeout`. Fails when the
+    /// offer was replaced (it is only valid while it is the current selection).
+    pub fn read_offer(&self, oid: u64, mime: &str, max: usize, timeout: Duration) -> Result<Vec<u8>, crate::data::ReadError> {
+        use crate::data::ReadError;
+        let (tx, rx) = mpsc_channel();
+        self.send(Cmd::Data(crate::data::DataCmd::Receive { oid, mime: mime.to_string(), reply: tx }));
+        let fd = rx.recv_timeout(timeout).map_err(|_| ReadError::Timeout)?.map_err(ReadError::Gone)?;
+        crate::data::read_limited(fd.as_raw_fd(), max, timeout)
+    }
+}
+
 impl Link {
     pub fn spawn(self, cfg: Config, deps: Deps) -> io::Result<Handle> {
-        let shared = Arc::new(Shared { status: AtomicU8::new(status_to_u8(Status::Connecting)), stats: Mutex::new(Stats::default()) });
+        let shared = Arc::new(Shared { status: AtomicU8::new(status_to_u8(Status::Connecting)), stats: Mutex::new(Stats::default()), caps: Mutex::new(Default::default()) });
         let s2 = shared.clone();
-        let (rx, waker) = (self.rx, self.waker.clone());
-        let join = std::thread::Builder::new().name("rbwayland".into()).spawn(move || run(rx, waker, cfg, deps, s2))?;
+        let (rx, waker, tx) = (self.rx, self.waker.clone(), self.tx.clone());
+        let join = std::thread::Builder::new().name("rbwayland".into()).spawn(move || run(rx, tx, waker, cfg, deps, s2))?;
         Ok(Handle { tx: self.tx, waker: self.waker, shared, join: Mutex::new(Some(join)) })
     }
 }
@@ -146,6 +190,17 @@ impl Handle {
     /// `FLAG_KEEP_SCREEN_ON` / video playing: `zwp_idle_inhibitor_v1` on the task's toplevel.
     pub fn set_idle_inhibit(&self, task: i32, on: bool) {
         self.send(Cmd::IdleInhibit(task, on));
+    }
+
+    /// Android gave the pointer capture of `task`'s window away or took it (`View.requestPointerCapture` / `releasePointerCapture`): the
+    /// compositor's pointer is locked to the window's content while it is on (docs/core/rbwayland.md "Pointer capture").
+    pub fn set_pointer_capture(&self, task: i32, on: bool) {
+        self.send(Cmd::PointerCapture(task, on));
+    }
+
+    /// The clipboard / drag and drop half of the handle (cheap to clone, usable from any thread).
+    pub fn data(&self) -> DataHandle {
+        DataHandle { tx: self.tx.clone(), waker: self.waker.clone(), shared: self.shared.clone() }
     }
 
     pub fn status(&self) -> Status {
@@ -215,6 +270,14 @@ fn settle(p: &mut Presenter, rx: &Receiver<Cmd>, barriers: &mut Vec<Sender<()>>)
                     progressed = true;
                     p.set_idle_inhibit(t, on);
                 }
+                Ok(Cmd::PointerCapture(t, on)) => {
+                    progressed = true;
+                    p.set_pointer_capture(t, on);
+                }
+                Ok(Cmd::Data(c)) => {
+                    progressed = true;
+                    p.data_cmd(c);
+                }
                 Ok(Cmd::Barrier(b)) => barriers.push(b),
                 Ok(Cmd::Shutdown) => return false,
                 Err(_) => break,
@@ -250,8 +313,9 @@ fn disconnect(p: &mut Presenter, why: &Error, shared: &Shared, cfg: &Config) -> 
     }
 }
 
-fn run(rx: Receiver<Cmd>, waker: Arc<Waker>, cfg: Config, deps: Deps, shared: Arc<Shared>) {
+fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, waker: Arc<Waker>, cfg: Config, deps: Deps, shared: Arc<Shared>) {
     let mut p = Presenter::down(cfg.clone(), deps);
+    p.set_data_channel(tx, waker.clone());
     let mut next_connect: Option<Instant> = Some(Instant::now());
     let mut barriers: Vec<Sender<()>> = vec![];
     let mut gave_up = false;
@@ -298,6 +362,7 @@ fn run(rx: Receiver<Cmd>, waker: Arc<Waker>, cfg: Config, deps: Deps, shared: Ar
         }
         p.stats.loops += 1;
         *shared.stats.lock().unwrap() = p.stats.clone();
+        *shared.caps.lock().unwrap() = p.data_caps();
         for b in barriers.drain(..) {
             let _ = b.send(());
         }

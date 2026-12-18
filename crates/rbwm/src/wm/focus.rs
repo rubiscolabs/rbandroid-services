@@ -48,6 +48,9 @@ fn sub_rank(t: i32) -> i32 {
 
 type ZKey = (i32, i64, i64, u64, i32, u64);
 
+/// Added to the task rank of a pinned task: above any real position.
+const PINNED_RANK_BASE: i64 = 1 << 40;
+
 impl WindowManager {
     fn root_of<'a>(&'a self, w: &'a Window) -> &'a Window {
         let mut cur = w;
@@ -63,13 +66,30 @@ impl WindowManager {
         let group = type_layer(root.attrs.type_);
         let (task_rank, act_rank) = match self.tokens.get(&root.token).and_then(|t| t.activity.as_ref()) {
             Some(a) => {
-                let rank = self.displays.get(&root.display).and_then(|dc| dc.task_order.iter().position(|t| *t == a.task)).map(|p| p as i64 + 1).unwrap_or(0);
+                let mut rank = self.displays.get(&root.display).and_then(|dc| dc.task_order.iter().position(|t| *t == a.task)).map(|p| p as i64 + 1).unwrap_or(0);
+                // the pinned (picture-in-picture) task is always on top of every other task (`WindowConfiguration.isAlwaysOnTop`)
+                if self.tasks.get(&a.task).is_some_and(|t| t.info.windowing_mode == wmode::WINDOWING_MODE_PINNED) {
+                    rank += PINNED_RANK_BASE;
+                }
                 (rank, a.order as i64)
             }
             None => (0, 0),
         };
         let sub = if w.id == root.id { 0 } else { sub_rank(w.attrs.type_) };
-        (group, task_rank, act_rank, root.add_seq, sub, w.add_seq)
+        // An activity's base application window is the bottom of its token, whenever it was added: a dialog an activity shows in
+        // `onCreate` (the permission controller's role request) is added BEFORE the decor window, and must still be above it. Ordered by
+        // add time alone the transparent decor window covered the dialog and took its touches.
+        let seq = match self.tokens.get(&root.token) {
+            Some(t) if t.activity.is_some() && root.attrs.type_ == wtype::TYPE_BASE_APPLICATION => {
+                let first_other = t.windows.iter().filter(|id| **id != root.id).filter_map(|id| self.windows.get(id)).filter(|x| x.parent.is_none() && x.attrs.type_ != wtype::TYPE_APPLICATION_STARTING).map(|x| x.add_seq).min();
+                match first_other {
+                    Some(m) if m < root.add_seq => m.saturating_sub(1),
+                    _ => root.add_seq,
+                }
+            }
+            _ => root.add_seq,
+        };
+        (group, task_rank, act_rank, seq, sub, w.add_seq)
     }
 
     /// `DisplayContent.computeImeLayeringTarget`: the top window the IME is layered above.
@@ -118,6 +138,15 @@ impl WindowManager {
         }
     }
 
+    /// `ActivityRecord.isVisible()` as opposed to `isVisibleRequested()`: what is on screen. An activity that was told to hide stays
+    /// on screen while `closing` (see [`ActivityData::closing`]).
+    pub(crate) fn token_shown(&self, w: &Window) -> bool {
+        match self.tokens.get(&w.token).and_then(|t| t.activity.as_ref()) {
+            Some(a) => a.visible_requested || a.closing,
+            None => true,
+        }
+    }
+
     fn parent_hidden(&self, w: &Window) -> bool {
         w.parent.and_then(|p| self.windows.get(&p)).is_some_and(|p| p.view_visibility != VIEW_VISIBLE || !p.policy_visible)
     }
@@ -133,7 +162,11 @@ impl WindowManager {
 
     /// `WindowState.canReceiveKeys()`.
     pub(crate) fn can_receive_keys(&self, w: &Window) -> bool {
-        self.visible_requested_or_adding(w) && w.view_visibility == VIEW_VISIBLE && (w.attrs.flags & flag::NOT_FOCUSABLE) == 0
+        // `WindowConfiguration.canReceiveKeys`: a window of the pinned (picture-in-picture) task is touchable but never focused
+        self.visible_requested_or_adding(w)
+            && w.view_visibility == VIEW_VISIBLE
+            && (w.attrs.flags & flag::NOT_FOCUSABLE) == 0
+            && self.window_windowing_mode(w) != wmode::WINDOWING_MODE_PINNED
     }
 
     /// `WindowState.canBeImeTarget()`.

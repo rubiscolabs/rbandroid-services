@@ -236,6 +236,38 @@ fn fullscreen_tasks_follow_display_size_changes_but_freeform_do_not() {
     assert_eq!(wm.window_info(WindowId(501)).unwrap().frame, Rect::new(10, 10, 500, 500));
 }
 
+/// Desktop windows: two tasks of the SAME size, window A grows (the display gets room for it): window B must keep its own bounds, and its windows
+/// their frames. (`set_display_size` makes a fullscreen task whose bounds equal the old display follow it: the bug where every other Android window
+/// took the size of the one being resized / focused.)
+#[test]
+fn growing_the_display_for_one_desktop_window_never_resizes_another() {
+    let mut wm = phone_no_bars();
+    open_sessions(&mut wm);
+    let (w, h) = {
+        let i = wm.display_info(0).unwrap();
+        (i.logical_width, i.logical_height)
+    };
+    // two tasks that both happen to be exactly as large as the display
+    let (_a, _) = fullscreen_task(&mut wm, 10, 100);
+    let (_b, _) = fullscreen_task(&mut wm, 11, 101);
+    // A is resized to a bigger window; the display only grows to hold it
+    wm.set_task_bounds(rbwm::TaskId(10), Rect::new(0, 0, w + 200, h + 100)).unwrap();
+    wm.set_display_size_keep_tasks(0, w + 200, h + 100, 420).unwrap();
+    for (tok, win, task) in [(TokenId(100), 500, 10), (TokenId(101), 501, 11)] {
+        let mut a = app_attrs(tok);
+        a.layout_in_display_cutout_mode = cutout_mode::ALWAYS;
+        show_window(&mut wm, APP_SESSION, win, a);
+        let want = if task == 10 { Rect::new(0, 0, w + 200, h + 100) } else { Rect::new(0, 0, w, h) };
+        assert_eq!(wm.window_info(WindowId(win)).unwrap().frame, want, "task {task}");
+    }
+    // focusing B, then B being sized, then the display growing again: A and B each keep their own
+    wm.focus_task(rbwm::TaskId(11)).unwrap();
+    wm.set_task_bounds(rbwm::TaskId(11), Rect::new(0, 0, w + 50, h + 20)).unwrap();
+    wm.set_display_size_keep_tasks(0, w + 200, h + 100, 420).unwrap();
+    assert_eq!(wm.window_info(WindowId(500)).unwrap().frame, Rect::new(0, 0, w + 200, h + 100));
+    assert_eq!(wm.window_info(WindowId(501)).unwrap().frame, Rect::new(0, 0, w + 50, h + 20));
+}
+
 #[test]
 fn display_config_events_for_apps() {
     let mut wm = phone();

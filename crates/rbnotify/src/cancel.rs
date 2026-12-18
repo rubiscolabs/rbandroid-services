@@ -808,6 +808,13 @@ impl NotificationService {
         self.mark_dirty(host);
     }
 
+    /// The package was force-stopped (`ACTION_PACKAGE_RESTARTED`, `NotificationManagerService.mPackageIntentReceiver`): every notification of it goes,
+    /// foreground-service ones included (their service is gone), and the settings stay.
+    pub fn on_package_restarted(&mut self, host: &mut dyn Host, pkg: &str, user_id: i32) {
+        self.cancel_all_notifications_int(host, pkg, None, 0, 0, user_id, REASON_PACKAGE_CHANGED);
+        self.run_deferred(host);
+    }
+
     /// `clearData(pkg, uid, fromApp)`: app data cleared; notifications and settings are dropped.
     pub fn clear_data(&mut self, host: &mut dyn Host, caller: Caller, pkg: &str, uid: i32) -> NResult<()> {
         self.check_caller_is_system(caller)?;

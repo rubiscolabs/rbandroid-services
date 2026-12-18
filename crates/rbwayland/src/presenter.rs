@@ -25,9 +25,13 @@ use rbsf::service::monotonic_ns;
 use rbsf::wire::FloatRect;
 
 use crate::api::*;
+use crate::capture::{Act, Capture, Chord, Facts};
 use crate::conn::{Connection, Error, Event, Global};
+use crate::decor::{self, BarState, Button, Frame, Hit, Piece, PieceKind};
+use crate::pipchrome::PipCtl;
 use crate::geom::{self, fourcc_is_opaque, rect_to_logical, to_pixels, IRect, Placement, Stack};
 use crate::proto;
+use crate::splash::StartingContent;
 use crate::wire::{to_fixed, Value};
 
 macro_rules! trace {
@@ -60,6 +64,9 @@ macro_rules! wtrace {
     };
 }
 
+mod pipwin;
+use pipwin::PipWin;
+
 /// `DRM_FORMAT_MOD_INVALID`: "the compositor chooses" (implicit modifier).
 pub const MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
@@ -88,6 +95,13 @@ struct Bound {
     seat: Option<u32>,
     text_mgr: Option<u32>,
     deco_mgr: Option<u32>,
+    cursor_mgr: Option<u32>,
+    icon_mgr: Option<u32>,
+    /// `zwlr_layer_shell_v1` (the picture-in-picture window of sway / KWin / Hyprland)
+    layer_shell: Option<u32>,
+    /// `zwp_pointer_constraints_v1` + `zwp_relative_pointer_manager_v1`: pointer capture (`crate::capture`)
+    constraints: Option<u32>,
+    relative_mgr: Option<u32>,
     shm_formats: HashSet<u32>,
     dmabuf_mods: HashSet<(u32, u64)>,
     clk_id: u32,
@@ -112,6 +126,11 @@ impl Bound {
             seat: None,
             text_mgr: None,
             deco_mgr: None,
+            cursor_mgr: None,
+            icon_mgr: None,
+            layer_shell: None,
+            constraints: None,
+            relative_mgr: None,
             shm_formats: HashSet::new(),
             dmabuf_mods: HashSet::new(),
             clk_id: 1,
@@ -130,6 +149,16 @@ enum Role {
     XdgSurface(i32),
     Toplevel(i32),
     Fractional(i32),
+    /// `zxdg_toplevel_decoration_v1` of a task's toplevel
+    Deco(i32),
+    /// a CPU drawn buffer of a decoration piece
+    DecoBuf(i32, PieceKind),
+    /// a CPU drawn buffer of a task's starting window (splash screen)
+    SplashBuf(i32),
+    /// `zwlr_layer_surface_v1` of a picture-in-picture window
+    Layer(i32),
+    /// the CPU drawn overlay of a picture-in-picture window
+    PipChromeBuf(i32),
     Buffer(BufKey),
     Solid,
     Frame,
@@ -177,6 +206,10 @@ struct BufRec {
     sf_released: bool,
     failed: bool,
     evicted: bool,
+    /// a three-plane YUV buffer (YV12 / I420) the compositor cannot import: converted to NV12 into a presenter-owned dma-buf
+    conv: Option<crate::yuvconv::Conv>,
+    /// rbsf latched the buffer again since the last conversion
+    conv_dirty: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -197,6 +230,31 @@ struct Sub {
     viewport: u32,
     alpha: Option<u32>,
     ap: Applied,
+}
+
+/// One decoration subsurface (a piece of `decor::Frame::pieces`).
+struct DecoSub {
+    kind: PieceKind,
+    surface: u32,
+    subsurface: u32,
+    viewport: u32,
+    /// the `wl_shm` buffer on the surface (0 = none yet), and the one it replaced that the compositor may still read
+    buffer: u32,
+    retired: Option<u32>,
+    /// everything the picture depends on: a changed key repaints
+    key: u64,
+    rect: decor::Rect,
+    input: Option<decor::Rect>,
+}
+
+/// What a starting window's picture was drawn for: it is drawn again when any of these changes (a resize, a scale change).
+#[derive(Clone, Debug, PartialEq)]
+struct SplashKey {
+    content: Arc<StartingContent>,
+    /// window geometry (content plus title bar), logical
+    geom: (i32, i32),
+    scale120: u32,
+    bar: i32,
 }
 
 struct Window {
@@ -224,11 +282,50 @@ struct Window {
     pend_states: WindowStates,
     reported: Option<WindowSize>,
     inhibit: bool,
+    // ---- decorations (docs/NATIVE.md "Window chrome") ----
+    /// `zxdg_toplevel_decoration_v1.configure` mode of the compositor (1 client side, 2 server side)
+    srv_mode: Option<u32>,
+    /// we draw the title bar and the resize borders (resolved at the last configure)
+    csd: bool,
+    /// the states of the last configure that was acked
+    states: WindowStates,
+    deco_subs: Vec<DecoSub>,
+    hover: Option<Button>,
+    pressed: Option<Button>,
+    /// the bar height the min / max size last told to the compositor were made for
+    limits: Option<i32>,
+    /// when the size was last handed to Android, and when the next one is due (a drag is throttled)
+    last_report_at: Option<Instant>,
+    report_due: Option<Instant>,
+    icon_key: Option<Arc<IconImage>>,
+    /// the starting window's picture on the toplevel's own surface: what it was drawn for, its `wl_shm` buffer (0 = the transparent
+    /// backdrop is attached) and the one it replaced, which the compositor may still read
+    splash_key: Option<SplashKey>,
+    splash_buf: u32,
+    splash_retired: Option<u32>,
+    /// A released splash (the activity drew) waits for the app's own buffers; if they have not come by then it goes anyway.
+    splash_deadline: Option<Instant>,
+    /// that deadline passed: the splash is off whatever the registry still says
+    splash_forced_off: bool,
+    /// `zwlr_layer_surface_v1` (a picture-in-picture window made with the layer shell: `xdg` and `toplevel` are 0)
+    layer: u32,
+    /// set while this is the task's picture-in-picture window
+    pip: Option<PipWin>,
+    /// a desktop window (the system takes the input): the window's background fills what the app's picture does not cover
+    desktop: bool,
+    /// the window's background colour (opaque `0xFFRRGGBB`): the app's theme (its starting window), else a neutral one by night mode
+    bg: Option<u32>,
 }
 
 impl Window {
     fn wired(&self) -> bool {
         self.surface != 0
+    }
+    /// The decorations as they are now.
+    fn frame(&self) -> Frame {
+        let bar = self.csd && !self.states.fullscreen;
+        let free = bar && !self.states.maximized;
+        Frame { fill: self.desktop, content: self.logical, bar, shadow: free, resizable: free }
     }
 }
 
@@ -250,12 +347,42 @@ struct InputState {
     text_task: Option<i32>,
     /// touch id -> task it went down in
     touch_tasks: HashMap<i32, i32>,
+    /// tasks that got a touch down / motion / up since the last [`I::TouchFrame`] we sent them (what `wl_touch.frame` must flush)
+    touch_pending: BTreeSet<i32>,
     axis: crate::input::AxisAcc,
     axis_task: Option<i32>,
     /// `zwp_text_input_v3`: the string of the pending `commit_string`, pending `delete_surrounding_text`, our `commit` count
     text_commit: Option<String>,
     text_delete: Option<(u32, u32)>,
     text_serial: u32,
+    // ---- client-side decorations ----
+    /// the serial of the last pointer `enter` / button / touch down (what `move`, `resize`, `show_window_menu` and the cursor shape need)
+    enter_serial: u32,
+    last_serial: u32,
+    /// the surface the pointer is on: its offset in window coordinates
+    ptr_off: (f64, f64),
+    /// the pointer position in window coordinates (logical, fractional)
+    ptr_pos: (f64, f64),
+    ptr_hit: Option<Hit>,
+    /// buttons held that went down on the Android content: the content keeps the events until they are all up
+    content_buttons: u32,
+    /// a press on the decoration: what it was on
+    deco_press: Option<Hit>,
+    /// `wp_cursor_shape_device_v1` of the pointer, and the shape last set
+    cursor_dev: u32,
+    cursor_shape: u32,
+    last_click: Option<(Instant, i32, f64, f64)>,
+    /// touch id -> the decoration it went down on
+    touch_deco: HashMap<i32, Hit>,
+    /// touch id -> the control of a picture-in-picture window it went down on
+    touch_pip: HashMap<i32, (i32, PipCtl)>,
+    // ---- pointer capture (crate::capture) ----
+    /// `zwp_locked_pointer_v1` of the window that has the lock (0 = none) and the `zwp_relative_pointer_v1` of the pointer
+    lock_obj: u32,
+    rel_obj: u32,
+    chord: Chord,
+    /// the last position while the capture is carried by positions (a compositor without pointer constraints)
+    cap_last: Option<(f64, f64)>,
 }
 
 pub(crate) struct Presenter {
@@ -291,10 +418,14 @@ pub(crate) struct Presenter {
     warned: HashSet<&'static str>,
     pub display: Option<DisplayInfoSnapshot>,
     inp: InputState,
+    cap: Capture,
+    data: crate::data::DataState,
     last_frame_commit_ns: Option<i64>,
     /// `RB_WLSTATS=1`: gaps between frame commits (us) since the last report
     gap_samples: Vec<u32>,
     last_report: Instant,
+    rep_convs: u64,
+    rep_conv_ns: u64,
     /// monotonic time of the last frame callback of the pacing chain / the last presentation feedback (0 = never): the compositor is alive
     last_cb_ns: i64,
     last_present_ns: i64,
@@ -353,7 +484,7 @@ fn wl_shm_format(fourcc: u32) -> u32 {
 impl Presenter {
     /// Binds the globals on a fresh connection (a blocking roundtrip, called from the dispatch thread before
     /// its loop starts).
-    fn bind_globals(conn: &mut Connection, cfg: &Config, want_input: bool) -> Result<Bound, Error> {
+    fn bind_globals(conn: &mut Connection, cfg: &Config, want_input: bool, want_seat: bool) -> Result<Bound, Error> {
         conn.init_registry()?;
         conn.roundtrip(Duration::from_secs(5))?;
         let need = |conn: &Connection, name: &str| -> Result<Global, Error> { conn.find_global(name).cloned().ok_or_else(|| Error::Usage(format!("the compositor has no {name}"))) };
@@ -371,7 +502,6 @@ impl Presenter {
             opt(conn, "wp_alpha_modifier_v1"),
             opt(conn, "wl_output"),
         );
-        let _ = cfg;
         let compositor = conn.bind(&c, &proto::wl_compositor::INTERFACE, 6)?;
         let subcompositor = conn.bind(&sc, &proto::wl_subcompositor::INTERFACE, 1)?;
         let shm = conn.bind(&sh, &proto::wl_shm::INTERFACE, 1)?;
@@ -385,13 +515,20 @@ impl Presenter {
         let alpha = a.map(|g| conn.bind(&g, &proto::wp_alpha_modifier_v1::INTERFACE, 1)).transpose()?;
         let output = o.map(|g| conn.bind(&g, &proto::wl_output::INTERFACE, 4)).transpose()?;
         // the seat, text input and the server-side decoration manager only when somebody takes the input (`Deps::input`)
-        let seat = if want_input { opt(conn, "wl_seat").map(|g| conn.bind(&g, &proto::wl_seat::INTERFACE, 7)).transpose()? } else { None };
+        let seat = if want_seat { opt(conn, "wl_seat").map(|g| conn.bind(&g, &proto::wl_seat::INTERFACE, 7)).transpose()? } else { None };
         let text_mgr = if want_input && seat.is_some() && std::env::var_os("RBWAYLAND_NO_TEXT_INPUT").is_none() {
             opt(conn, "zwp_text_input_manager_v3").map(|g| conn.bind(&g, &proto::zwp_text_input_manager_v3::INTERFACE, 1)).transpose()?
         } else {
             None
         };
-        let deco_mgr = if want_input { opt(conn, "zxdg_decoration_manager_v1").map(|g| conn.bind(&g, &proto::zxdg_decoration_manager_v1::INTERFACE, 1)).transpose()? } else { None };
+        let deco_mgr = if want_input && cfg.decoration != DecorationPref::None { opt(conn, "zxdg_decoration_manager_v1").map(|g| conn.bind(&g, &proto::zxdg_decoration_manager_v1::INTERFACE, 1)).transpose()? } else { None };
+        // resize cursors of the client-side borders, and the window icon
+        let cursor_mgr = if want_input { opt(conn, "wp_cursor_shape_manager_v1").map(|g| conn.bind(&g, &proto::wp_cursor_shape_manager_v1::INTERFACE, 1)).transpose()? } else { None };
+        let icon_mgr = if want_input { opt(conn, "xdg_toplevel_icon_manager_v1").map(|g| conn.bind(&g, &proto::xdg_toplevel_icon_manager_v1::INTERFACE, 1)).transpose()? } else { None };
+        let layer_shell = if cfg.pip_role != PipRole::Toplevel { opt(conn, "zwlr_layer_shell_v1").map(|g| conn.bind(&g, &proto::zwlr_layer_shell_v1::INTERFACE, 1)).transpose()? } else { None };
+        // pointer capture: only with a seat somebody takes the input from
+        let constraints = if want_input && seat.is_some() && std::env::var_os("RBWAYLAND_NO_POINTER_LOCK").is_none() { opt(conn, "zwp_pointer_constraints_v1").map(|g| conn.bind(&g, &proto::zwp_pointer_constraints_v1::INTERFACE, 1)).transpose()? } else { None };
+        let relative_mgr = if constraints.is_some() { opt(conn, "zwp_relative_pointer_manager_v1").map(|g| conn.bind(&g, &proto::zwp_relative_pointer_manager_v1::INTERFACE, 1)).transpose()? } else { None };
         Ok(Bound {
             compositor,
             subcompositor,
@@ -407,6 +544,11 @@ impl Presenter {
             seat,
             text_mgr,
             deco_mgr,
+            cursor_mgr,
+            icon_mgr,
+            layer_shell,
+            constraints,
+            relative_mgr,
             shm_formats: HashSet::new(),
             dmabuf_mods: HashSet::new(),
             clk_id: 1,
@@ -454,9 +596,13 @@ impl Presenter {
             warned: HashSet::new(),
             display: None,
             inp: InputState::default(),
+            cap: Capture::default(),
+            data: crate::data::DataState::new(),
             last_frame_commit_ns: None,
             gap_samples: Vec::new(),
             last_report: Instant::now(),
+            rep_convs: 0,
+            rep_conv_ns: 0,
             last_cb_ns: 0,
             last_present_ns: 0,
             anchor_ns: None,
@@ -468,7 +614,7 @@ impl Presenter {
 
     /// Connects to a (new) compositor: binds the globals, then rebuilds every window from the model.
     pub fn attach(&mut self, mut conn: Connection) -> Result<(), Error> {
-        let g = Presenter::bind_globals(&mut conn, &self.cfg, self.deps.input.is_some())?;
+        let g = Presenter::bind_globals(&mut conn, &self.cfg, self.deps.input.is_some(), self.deps.input.is_some() || self.deps.data.is_some())?;
         self.roles.clear();
         self.roles.insert(g.wm_base, Role::WmBase);
         self.roles.insert(g.shm, Role::Shm);
@@ -486,6 +632,11 @@ impl Presenter {
         }
         self.g = g;
         self.inp = InputState::default();
+        self.data.reset();
+        if self.deps.data.is_some() {
+            let seat = self.g.seat.unwrap_or(0);
+            self.data.bind(&mut conn, seat, true)?;
+        }
         self.conn = conn;
         self.solids.clear();
         // the globals' initial events (shm formats, dmabuf modifiers, output mode, clock id)
@@ -548,12 +699,20 @@ impl Presenter {
             w.fractional = None;
             w.inhibitor = None;
             w.subs.clear();
+            w.deco_subs.clear();
+            w.limits = None;
+            w.icon_key = None;
             w.stack = Stack::new();
             w.backdrop_size = None;
+            w.splash_key = None;
+            w.splash_buf = 0;
+            w.splash_retired = None;
             w.configured = false;
         }
         self.roles.clear();
         self.inp = InputState::default();
+        self.cap.connection_lost();
+        self.data.reset();
         self.solids.clear();
         self.frame_cbs.clear();
         self.feedbacks.clear();
@@ -706,11 +865,12 @@ impl Presenter {
                 r.desc = desc;
                 r.fence = i.acquire_fence;
                 r.sf_released = false;
+                r.conv_dirty = true;
             }
             None => {
                 self.bufs.insert(
                     key,
-                    BufRec { layer: i.layer_id, id: i.buffer_id, gb: i.buffer, desc, fence: i.acquire_fence, wl: None, in_use: false, owed: false, sf_released: false, failed: false, evicted: false },
+                    BufRec { layer: i.layer_id, id: i.buffer_id, gb: i.buffer, desc, fence: i.acquire_fence, wl: None, in_use: false, owed: false, sf_released: false, failed: false, evicted: false, conv: None, conv_dirty: true },
                 );
             }
         }
@@ -906,6 +1066,7 @@ impl Presenter {
                 w.subs.remove(&id)
             });
             if let Some(s) = sub {
+                wtrace!("wl-destroy-sub task {task:?} layer {id}");
                 self.destroy_sub(&s)?;
                 waiting = keys.clone();
             }
@@ -953,7 +1114,15 @@ impl Presenter {
         }
         let Some(info) = self.deps.windows.window_for_task(task) else { return Ok(false) };
         let scale = self.cfg.scale_override.unwrap_or(120);
-        let (surface, xdg, toplevel, viewport) = {
+        let pip_layer = info.pip.is_some() && self.pip_uses_layer();
+        let (surface, xdg, toplevel, layer, viewport) = if pip_layer {
+            // the picture-in-picture window as an overlay layer surface in a corner (sway, KWin, Hyprland)
+            match self.make_layer_surface(task, &info, scale) {
+                Ok((surface, layer, viewport)) => (surface, 0, 0, layer, viewport),
+                Err(Error::Usage(_)) => return Ok(false),
+                Err(e) => return Err(e),
+            }
+        } else {
             let g = &self.g;
             let c = &mut self.conn;
             let surface = c.create(g.compositor, proto::wl_compositor::req::CREATE_SURFACE, &proto::wl_surface::INTERFACE, |id| vec![Value::NewId(id)])?;
@@ -962,21 +1131,27 @@ impl Presenter {
             c.request(toplevel, proto::xdg_toplevel::req::SET_TITLE, vec![Value::str(&info.title)])?;
             c.request(toplevel, proto::xdg_toplevel::req::SET_APP_ID, vec![Value::str(&info.app_id())])?;
             let viewport = c.create(g.viewporter, proto::wp_viewporter::req::GET_VIEWPORT, &proto::wp_viewport::INTERFACE, |id| vec![Value::NewId(id), Value::Object(surface)])?;
-            (surface, xdg, toplevel, viewport)
+            (surface, xdg, toplevel, 0, viewport)
         };
         let fractional = match self.g.fractional {
             Some(m) => Some(self.conn.create(m, proto::wp_fractional_scale_manager_v1::req::GET_FRACTIONAL_SCALE, &proto::wp_fractional_scale_v1::INTERFACE, |id| vec![Value::NewId(id), Value::Object(surface)])?),
             None => None,
         };
         let mut deco = 0;
-        if let Some(m) = self.g.deco_mgr {
-            // a compositor that draws title bars (KDE, wlroots, Weston) gets to draw them; GNOME answers client-side: no bar
+        // (a picture-in-picture window has no title bar: it is all picture and our overlay)
+        if let (Some(m), true) = (self.g.deco_mgr, info.pip.is_none()) {
+            // a compositor that draws title bars (KDE, wlroots, Weston) gets to draw them; one that answers client side (or has no
+            // xdg-decoration at all: GNOME) leaves them to us (`on_configure`). `RB_WL_DECORATION=client` asks for no bar of its own.
             let d = self.conn.create(m, proto::zxdg_decoration_manager_v1::req::GET_TOPLEVEL_DECORATION, &proto::zxdg_toplevel_decoration_v1::INTERFACE, |id| vec![Value::NewId(id), Value::Object(toplevel)])?;
-            self.conn.request(d, proto::zxdg_toplevel_decoration_v1::req::SET_MODE, vec![Value::Uint(proto::zxdg_toplevel_decoration_v1::mode::SERVER_SIDE)])?;
+            let mode = if self.cfg.decoration == DecorationPref::Client { proto::zxdg_toplevel_decoration_v1::mode::CLIENT_SIDE } else { proto::zxdg_toplevel_decoration_v1::mode::SERVER_SIDE };
+            self.conn.request(d, proto::zxdg_toplevel_decoration_v1::req::SET_MODE, vec![Value::Uint(mode)])?;
+            self.roles.insert(d, Role::Deco(task));
             deco = d;
         }
-        self.roles.insert(xdg, Role::XdgSurface(task));
-        self.roles.insert(toplevel, Role::Toplevel(task));
+        if xdg != 0 {
+            self.roles.insert(xdg, Role::XdgSurface(task));
+            self.roles.insert(toplevel, Role::Toplevel(task));
+        }
         if let Some(f) = fractional {
             self.roles.insert(f, Role::Fractional(task));
         }
@@ -987,6 +1162,7 @@ impl Presenter {
             Some(w) => (w.logical, w.inhibit),
             None => ((0, 0), false),
         };
+        let pip = info.pip.as_ref().map(|_| self.new_pip_win());
         let mut w = Window {
             info,
             surface,
@@ -1008,6 +1184,25 @@ impl Presenter {
             pend_states: WindowStates::default(),
             reported: self.windows.get(&task).and_then(|w| w.reported),
             inhibit,
+            srv_mode: None,
+            csd: false,
+            states: WindowStates::default(),
+            deco_subs: vec![],
+            hover: None,
+            pressed: None,
+            limits: None,
+            last_report_at: None,
+            report_due: None,
+            icon_key: None,
+            splash_key: None,
+            splash_buf: 0,
+            splash_retired: None,
+            splash_deadline: None,
+            splash_forced_off: false,
+            layer,
+            desktop: self.deps.input.is_some() && pip.is_none(),
+            bg: None,
+            pip,
         };
         if inhibit {
             w.inhibitor = self.make_inhibitor(surface)?;
@@ -1015,6 +1210,7 @@ impl Presenter {
         if self.windows.insert(task, w).is_none() {
             self.stats.windows += 1;
         }
+        self.set_window_icon(task)?;
         trace!("window for task {task} created (surface {surface})");
         Ok(true)
     }
@@ -1046,16 +1242,41 @@ impl Presenter {
         match (self.windows.contains_key(&task), info) {
             (true, None) => self.destroy_window(task),
             (true, Some(info)) => {
+                // becoming (or ceasing to be) the picture-in-picture window is a different kind of window: it is made again
+                if self.windows[&task].info.pip.is_some() != info.pip.is_some() {
+                    self.destroy_window(task)?;
+                    return self.sync_window(task, None).map(|_| ());
+                }
                 let w = self.windows.get_mut(&task).unwrap();
+                let starting_changed = w.info.starting != info.starting;
                 let (title_changed, app_changed) = (w.info.title != info.title, w.info.app_id() != info.app_id());
+                let look_changed = title_changed || w.info.dark != info.dark;
                 w.info = info.clone();
                 if self.up && w.wired() {
                     let top = w.toplevel;
+                    let csd = w.csd && w.configured;
+                    if w.pip.is_some() {
+                        // the params / bounds of the pinned task changed: size, chrome
+                        if top != 0 && title_changed {
+                            self.conn.request(top, proto::xdg_toplevel::req::SET_TITLE, vec![Value::str(&info.title)])?;
+                        }
+                        self.pip_resize(task)?;
+                        self.sync_window(task, None)?;
+                        return Ok(());
+                    }
                     if title_changed {
                         self.conn.request(top, proto::xdg_toplevel::req::SET_TITLE, vec![Value::str(&info.title)])?;
                     }
                     if app_changed {
                         self.conn.request(top, proto::xdg_toplevel::req::SET_APP_ID, vec![Value::str(&info.app_id())])?;
+                    }
+                    self.set_window_icon(task)?;
+                    if starting_changed {
+                        // the splash went (or was swapped): the model decides in `sync_window` whether the real content is there to take over
+                        self.sync_window(task, None)?;
+                    } else if csd && look_changed {
+                        // the title of our own bar
+                        self.sync_window(task, None)?;
                     }
                     Ok(())
                 } else {
@@ -1069,6 +1290,14 @@ impl Presenter {
 
     fn destroy_window(&mut self, task: i32) -> Result<(), Error> {
         let Some(mut w) = self.windows.remove(&task) else { return Ok(()) };
+        // the pointer lock and the capture of a window that is going away (the lock object goes before the surface)
+        let acts = self.cap.window_gone(task);
+        for f in [&mut self.inp.ptr_task, &mut self.inp.kb_task] {
+            if *f == Some(task) {
+                *f = None;
+            }
+        }
+        self.cap_run(acts)?;
         // input focus in a window that is going away
         for f in [&mut self.inp.ptr_task, &mut self.inp.kb_task, &mut self.inp.text_task, &mut self.inp.axis_task] {
             if *f == Some(task) {
@@ -1076,6 +1305,7 @@ impl Presenter {
             }
         }
         self.inp.touch_tasks.retain(|_, t| *t != task);
+        self.inp.touch_pending.remove(&task);
         // presents that were waiting for this window will never come
         let now = monotonic_ns();
         let cbs: Vec<u32> = self.frame_cbs.iter().filter(|(_, f)| f.task == task).map(|(k, _)| *k).collect();
@@ -1101,6 +1331,17 @@ impl Presenter {
             for (_, s) in std::mem::take(&mut w.subs) {
                 self.destroy_sub(&s)?;
             }
+            for d in std::mem::take(&mut w.deco_subs) {
+                self.destroy_deco_sub(task, d)?;
+            }
+            // the overlay of a picture-in-picture window goes before its parent surface
+            let chrome = w.pip.as_mut().and_then(|p| p.chrome.take());
+            if let Some(ch) = chrome {
+                self.windows.insert(task, w);
+                self.windows.get_mut(&task).unwrap().pip.as_mut().unwrap().chrome = Some(ch);
+                self.destroy_chrome(task)?;
+                w = self.windows.remove(&task).unwrap();
+            }
             let c = &mut self.conn;
             if let Some(i) = w.inhibitor {
                 c.request(i, proto::zwp_idle_inhibitor_v1::req::DESTROY, vec![])?;
@@ -1113,11 +1354,23 @@ impl Presenter {
             if w.deco != 0 {
                 c.request(w.deco, proto::zxdg_toplevel_decoration_v1::req::DESTROY, vec![])?;
             }
-            c.request(w.toplevel, proto::xdg_toplevel::req::DESTROY, vec![])?;
-            c.request(w.xdg, proto::xdg_surface::req::DESTROY, vec![])?;
-            c.request(w.surface, proto::wl_surface::req::DESTROY, vec![])?;
+            if w.layer != 0 {
+                c.request(w.layer, proto::zwlr_layer_surface_v1::req::DESTROY, vec![])?;
+                self.roles.remove(&w.layer);
+            } else {
+                c.request(w.toplevel, proto::xdg_toplevel::req::DESTROY, vec![])?;
+                c.request(w.xdg, proto::xdg_surface::req::DESTROY, vec![])?;
+            }
+            self.conn.request(w.surface, proto::wl_surface::req::DESTROY, vec![])?;
+            for b in [w.splash_buf, w.splash_retired.unwrap_or(0)].into_iter().filter(|b| *b != 0) {
+                self.roles.remove(&b);
+                self.conn.request(b, proto::wl_buffer::req::DESTROY, vec![])?;
+            }
             self.roles.remove(&w.xdg);
             self.roles.remove(&w.toplevel);
+            if w.deco != 0 {
+                self.roles.remove(&w.deco);
+            }
             waiting = self.bufs.iter().filter(|(_, r)| r.in_use && self.layers.get(&r.layer).is_some_and(|l| l.task == Some(task))).map(|(k, _)| *k).collect();
         }
         if !waiting.is_empty() {
@@ -1153,6 +1406,96 @@ impl Presenter {
         self.check(r);
     }
 
+    /// `View.requestPointerCapture` of the app in `task`'s window (`on`) / its release: lock the compositor's pointer to the content.
+    pub fn set_pointer_capture(&mut self, task: i32, on: bool) {
+        let f = self.cap_facts();
+        let acts = if on {
+            self.cap.set_want(Some(task), f)
+        } else if self.cap.want() == Some(task) {
+            self.cap.set_want(None, f)
+        } else {
+            Vec::new()
+        };
+        self.inp.cap_last = None;
+        let r = self.cap_run(acts);
+        self.check(r);
+    }
+
+    /// What the capture decides from.
+    fn cap_facts(&self) -> Facts {
+        let content = self.inp.ptr_task.filter(|t| self.inp.ptr_hit == Some(Hit::Content) && self.windows.get(t).is_some_and(|w| w.pip.is_none()));
+        Facts { kb: self.inp.kb_task, content, can_lock: self.up && self.g.constraints.is_some() && self.inp.pointer != 0 }
+    }
+
+    /// A keyboard / pointer focus event: the capture may lock again.
+    fn cap_focus_event(&mut self) -> Result<(), Error> {
+        let f = self.cap_facts();
+        let acts = self.cap.focus_event(f);
+        self.cap_run(acts)
+    }
+
+    /// The pointer moved from one part of the window to another (or out of it).
+    fn cap_moved(&mut self) -> Result<(), Error> {
+        let f = self.cap_facts();
+        let acts = self.cap.moved(f);
+        self.cap_run(acts)
+    }
+
+    fn cap_run(&mut self, acts: Vec<Act>) -> Result<(), Error> {
+        use crate::input::InputEvent as I;
+        for a in acts {
+            match a {
+                Act::Lock(t) => {
+                    if !self.lock_pointer(t)? {
+                        // nothing to lock (no window yet): do not wait for a `locked` that cannot come
+                        let more = self.cap.unlocked();
+                        self.cap_run(more)?;
+                    }
+                }
+                Act::Unlock => self.unlock_pointer()?,
+                Act::HideCursor => {
+                    if self.inp.pointer != 0 {
+                        // the cursor of a game is not drawn: a null cursor surface for the serial of the pointer's entry
+                        self.inp.cursor_shape = u32::MAX;
+                        self.conn.request(self.inp.pointer, proto::wl_pointer::req::SET_CURSOR, vec![Value::Uint(self.inp.enter_serial), Value::Object(0), Value::Int(0), Value::Int(0)])?;
+                    }
+                }
+                Act::ShowCursor => {
+                    self.inp.cursor_shape = 0;
+                    if let Some(h) = self.inp.ptr_hit {
+                        self.set_cursor(h.cursor())?;
+                    }
+                }
+                Act::State(t, locked) => self.emit(t, 0, I::PointerLock { locked }),
+            }
+        }
+        Ok(())
+    }
+
+    /// `lock_pointer` on `task`'s toplevel surface, persistent: the compositor activates it while the surface has the focus. `false` = no window.
+    fn lock_pointer(&mut self, task: i32) -> Result<bool, Error> {
+        let (Some(m), true) = (self.g.constraints, self.inp.pointer != 0) else { return Ok(false) };
+        let Some(w) = self.windows.get(&task).filter(|w| w.wired() && w.pip.is_none()) else { return Ok(false) };
+        let (surface, pointer) = (w.surface, self.inp.pointer);
+        if self.inp.lock_obj != 0 {
+            self.unlock_pointer()?;
+        }
+        self.inp.lock_obj = self.conn.create(m, proto::zwp_pointer_constraints_v1::req::LOCK_POINTER, &proto::zwp_locked_pointer_v1::INTERFACE, |id| {
+            vec![Value::NewId(id), Value::Object(surface), Value::Object(pointer), Value::Object(0), Value::Uint(proto::zwp_pointer_constraints_v1::lifetime::PERSISTENT)]
+        })?;
+        trace!("task {task}: lock_pointer -> {}", self.inp.lock_obj);
+        Ok(true)
+    }
+
+    fn unlock_pointer(&mut self) -> Result<(), Error> {
+        if self.inp.lock_obj != 0 {
+            let o = std::mem::take(&mut self.inp.lock_obj);
+            trace!("unlock_pointer {o}");
+            self.conn.request(o, proto::zwp_locked_pointer_v1::req::DESTROY, vec![])?;
+        }
+        Ok(())
+    }
+
     fn window_origin(&self, task: i32) -> (i32, i32) {
         if let Some(o) = self.windows.get(&task).and_then(|w| w.info.origin) {
             return o;
@@ -1178,7 +1521,8 @@ impl Presenter {
             return Ok(false);
         }
         let has_layers = self.layers.values().any(|l| l.task == Some(task));
-        if !has_layers && !self.windows.contains_key(&task) {
+        // a task with a starting window has its toplevel before it has a single Android layer (the app's process is still starting)
+        if !has_layers && !self.windows.contains_key(&task) && !self.deps.windows.window_for_task(task).is_some_and(|i| i.starting.is_some()) {
             return Ok(false);
         }
         if !self.ensure_window(task)? {
@@ -1187,9 +1531,10 @@ impl Presenter {
         if !self.windows[&task].configured {
             return Ok(false);
         }
-        let (scale, logical, surface) = {
+        let (scale, logical, surface, geom) = {
             let w = &self.windows[&task];
-            (w.scale120, w.logical, w.surface)
+            let f = w.frame();
+            (w.scale120, w.logical, w.surface, f.geometry())
         };
         let (wpx, hpx) = (to_pixels(logical.0, scale), to_pixels(logical.1, scale));
         let origin = self.window_origin(task);
@@ -1198,31 +1543,33 @@ impl Presenter {
         // desired layers, bottom to top
         let order: Vec<LayerId> = self.z.iter().filter(|l| self.layers.get(l).is_some_and(|r| r.task == Some(task))).copied().collect();
         let mut want: Vec<(LayerId, Placement, Desired)> = vec![];
+        // NEVER scaled: while the window is being resized Android's picture may be of the old size; it stays 1:1 at the top left (rbsf does not scale
+        // a window's own layer to its destination frame), cropped to the window by `clip`, and the window's background colour fills the rest
         for id in order {
             let snap = self.layers[&id].snap.clone();
             if snap.kind == LayerKind::Mirror || snap.kind == LayerKind::Container {
                 continue;
             }
-            match snap.kind {
+            let (opaque, desired) = match snap.kind {
                 LayerKind::Effect if snap.buffer.is_none() => {
-                    let Some(p) = geom::place(&snap, false, Some(clip)) else { continue };
-                    let Some(c) = p.color else { continue };
+                    let Some(c) = geom::place(&snap, false, Some(clip)).and_then(|p| p.color) else { continue };
                     let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
-                    let argb = (q(c[3]) << 24) | (q(c[0]) << 16) | (q(c[1]) << 8) | q(c[2]);
-                    want.push((id, p, Desired::Solid(argb)));
+                    (false, Desired::Solid((q(c[3]) << 24) | (q(c[0]) << 16) | (q(c[1]) << 8) | q(c[2])))
                 }
                 _ => {
                     let Some(b) = snap.buffer.as_ref() else { continue };
                     let key = (id, b.buffer_id);
                     let opaque = self.bufs.get(&key).and_then(|r| r.desc.as_ref().ok()).is_some_and(|d| fourcc_is_opaque(d.drm_fourcc));
-                    let Some(p) = geom::place(&snap, opaque, Some(clip)) else { continue };
-                    want.push((id, p, Desired::Buffer(key, b.frame_number)));
+                    (opaque, Desired::Buffer(key, b.frame_number))
                 }
-            }
+            };
+            let Some(p) = geom::place(&snap, opaque, Some(clip)) else { continue };
+            want.push((id, p, desired));
         }
-
         let mut changed = false;
         let mut used = vec![];
+        // the app's own picture is on the wire (a buffer, not just a colour): the starting window may give way to it in this commit
+        let mut real = false;
         for (id, p, d) in want {
             // the compositor must be able to read it: import now
             let wl = match &d {
@@ -1232,6 +1579,7 @@ impl Presenter {
                 },
                 Desired::Solid(argb) => self.solid_buffer(*argb)?,
             };
+            real |= matches!(d, Desired::Buffer(..));
             changed |= self.update_sub(task, id, &p, &d, wl, origin, scale)?;
             used.push(id);
         }
@@ -1256,26 +1604,124 @@ impl Presenter {
             self.conn.request(sub, proto::wl_subsurface::req::PLACE_ABOVE, vec![Value::Object(sibling)])?;
             changed = true;
         }
-        // the backdrop: the window's size
+        // the backdrop and the window geometry: the content plus the title bar (never the shadow)
+        // the starting window: shown while the model has one, and, once the model has taken it away because the activity drew, until the
+        // activity's own buffers are in this very commit (the subsurfaces are synchronized: they and the new parent state appear together)
+        let splash = {
+            let w = self.windows.get_mut(&task).unwrap();
+            match &w.info.starting {
+                None => {
+                    w.splash_forced_off = false;
+                    w.splash_deadline = None;
+                    None
+                }
+                Some(s) if s.release_when_drawn && (real || w.splash_forced_off) => None,
+                Some(s) => {
+                    if s.release_when_drawn {
+                        w.splash_deadline.get_or_insert_with(|| Instant::now() + SPLASH_RELEASE_WAIT);
+                    }
+                    Some(s.content.clone())
+                }
+            }
+        };
         let w = &self.windows[&task];
-        if w.backdrop_size != Some(logical) && logical.0 > 0 && logical.1 > 0 {
+        if w.backdrop_size != Some(geom) && geom.0 > 0 && geom.1 > 0 {
             let (vp, xdg, top) = (w.viewport, w.xdg, w.surface);
             let had = w.backdrop_size.is_some();
             let bd = self.backdrop;
             let c = &mut self.conn;
-            if !had {
+            if !had && splash.is_none() {
                 c.request(top, proto::wl_surface::req::ATTACH, vec![Value::Object(bd), Value::Int(0), Value::Int(0)])?;
                 c.request(top, proto::wl_surface::req::DAMAGE_BUFFER, vec![Value::Int(0), Value::Int(0), Value::Int(1), Value::Int(1)])?;
             }
-            c.request(vp, proto::wp_viewport::req::SET_DESTINATION, vec![Value::Int(logical.0), Value::Int(logical.1)])?;
-            c.request(xdg, proto::xdg_surface::req::SET_WINDOW_GEOMETRY, vec![Value::Int(0), Value::Int(0), Value::Int(logical.0), Value::Int(logical.1)])?;
-            self.windows.get_mut(&task).unwrap().backdrop_size = Some(logical);
+            c.request(vp, proto::wp_viewport::req::SET_DESTINATION, vec![Value::Int(geom.0), Value::Int(geom.1)])?;
+            if xdg != 0 {
+                c.request(xdg, proto::xdg_surface::req::SET_WINDOW_GEOMETRY, vec![Value::Int(0), Value::Int(0), Value::Int(geom.0), Value::Int(geom.1)])?;
+            }
+            self.windows.get_mut(&task).unwrap().backdrop_size = Some(geom);
             changed = true;
         }
+        changed |= self.update_splash(task, splash, geom, scale)?;
+        changed |= self.update_deco(task)?;
+        changed |= self.update_pip_chrome(task)?;
         if changed {
             self.commit_window(task, surface, commit)?;
         }
         Ok(changed)
+    }
+
+    /// The starting window's picture on the toplevel's own surface (`splash` = what should be there, `None` = the transparent backdrop):
+    /// drawn again whenever the geometry, the scale or the bar changes (a resize while the app is still starting), attached with an
+    /// opaque region over the content area. Returns true when something was sent (the caller commits the surface).
+    fn update_splash(&mut self, task: i32, splash: Option<Arc<StartingContent>>, geom: (i32, i32), scale: u32) -> Result<bool, Error> {
+        if geom.0 <= 0 || geom.1 <= 0 || self.windows[&task].backdrop_size != Some(geom) {
+            return Ok(false);
+        }
+        let (surface, bar, cur_key, cur_buf) = {
+            let w = &self.windows[&task];
+            (w.surface, w.frame().bar_h(), w.splash_key.clone(), w.splash_buf)
+        };
+        let want = splash.map(|content| SplashKey { content, geom, scale120: scale, bar });
+        if want == cur_key {
+            return Ok(false);
+        }
+        match want {
+            Some(key) => {
+                let (pw, ph) = (to_pixels(geom.0, scale), to_pixels(geom.1, scale));
+                let pm = crate::splash::render(&key.content, pw, ph, to_pixels(bar, scale), scale);
+                let buf = self.make_shm_buffer(&pm)?;
+                self.roles.insert(buf, Role::SplashBuf(task));
+                let c = &mut self.conn;
+                // opaque below the title bar: the compositor need not blend what it covers
+                let region = c.create(self.g.compositor, proto::wl_compositor::req::CREATE_REGION, &proto::wl_region::INTERFACE, |i| vec![Value::NewId(i)])?;
+                c.request(region, proto::wl_region::req::ADD, vec![Value::Int(0), Value::Int(bar), Value::Int(geom.0), Value::Int((geom.1 - bar).max(0))])?;
+                c.request(surface, proto::wl_surface::req::SET_OPAQUE_REGION, vec![Value::Object(region)])?;
+                c.request(region, proto::wl_region::req::DESTROY, vec![])?;
+                c.request(surface, proto::wl_surface::req::ATTACH, vec![Value::Object(buf), Value::Int(0), Value::Int(0)])?;
+                c.request(surface, proto::wl_surface::req::DAMAGE_BUFFER, vec![Value::Int(0), Value::Int(0), Value::Int(i32::MAX), Value::Int(i32::MAX)])?;
+                wtrace!("splash task {task}: {pw}x{ph} px for a {}x{} window", geom.0, geom.1);
+                self.retire_splash(task, Some((key, buf)))?;
+            }
+            None => {
+                let bd = self.backdrop;
+                let c = &mut self.conn;
+                c.request(surface, proto::wl_surface::req::SET_OPAQUE_REGION, vec![Value::Object(0)])?;
+                c.request(surface, proto::wl_surface::req::ATTACH, vec![Value::Object(bd), Value::Int(0), Value::Int(0)])?;
+                c.request(surface, proto::wl_surface::req::DAMAGE_BUFFER, vec![Value::Int(0), Value::Int(0), Value::Int(1), Value::Int(1)])?;
+                wtrace!("splash task {task}: gone");
+                self.retire_splash(task, None)?;
+            }
+        }
+        let _ = cur_buf;
+        Ok(true)
+    }
+
+    /// Records the new splash buffer (or none); the buffer before the previous one is destroyed now, the previous one on the next change
+    /// (the compositor may still read it until it has the new state).
+    fn retire_splash(&mut self, task: i32, new: Option<(SplashKey, u32)>) -> Result<(), Error> {
+        let stale = {
+            let w = self.windows.get_mut(&task).unwrap();
+            let stale = w.splash_retired.take();
+            if w.splash_buf != 0 {
+                w.splash_retired = Some(w.splash_buf);
+            }
+            match new {
+                Some((k, b)) => {
+                    w.splash_key = Some(k);
+                    w.splash_buf = b;
+                }
+                None => {
+                    w.splash_key = None;
+                    w.splash_buf = 0;
+                }
+            }
+            stale
+        };
+        if let Some(b) = stale {
+            self.roles.remove(&b);
+            self.conn.request(b, proto::wl_buffer::req::DESTROY, vec![])?;
+        }
+        Ok(())
     }
 
     /// The frame callback / presentation feedback / commit of a window's own surface.
@@ -1356,6 +1802,15 @@ impl Presenter {
             self.stats.vsyncs_fallback,
             self.period_ns as f64 / 1e6
         );
+        eprintln!(
+            "rbwayland: yuv conversions {} total {:.1} ms ({:.2} ms each), {} conversion buffers set up so far",
+            self.stats.convs - self.rep_convs,
+            (self.stats.conv_ns - self.rep_conv_ns) as f64 / 1e6,
+            if self.stats.convs > self.rep_convs { (self.stats.conv_ns - self.rep_conv_ns) as f64 / 1e6 / (self.stats.convs - self.rep_convs) as f64 } else { 0.0 },
+            self.stats.conv_imports
+        );
+        self.rep_convs = self.stats.convs;
+        self.rep_conv_ns = self.stats.conv_ns;
         self.last_report = Instant::now();
     }
 
@@ -1367,6 +1822,7 @@ impl Presenter {
         }
         s.ap.buffer = None;
         let surface = s.surface;
+        wtrace!("wl-attach-null task {task} layer {id:?} (unmapped: not drawn any more)");
         self.conn.request(surface, proto::wl_surface::req::ATTACH, vec![Value::Object(0), Value::Int(0), Value::Int(0)])?;
         self.conn.request(surface, proto::wl_surface::req::COMMIT, vec![])?;
         Ok(true)
@@ -1405,6 +1861,8 @@ impl Presenter {
         self.ensure_sub(task, id)?;
         let local = IRect { x0: p.dst.x0 - origin.0, y0: p.dst.y0 - origin.1, x1: p.dst.x1 - origin.0, y1: p.dst.y1 - origin.1 };
         let (x, y, w, h) = rect_to_logical(local, scale);
+        // the Android content starts below the title bar
+        let y = y + self.windows[&task].frame().bar_h();
         if wtrace_on() {
             let sn = &self.layers[&id].snap;
             wtrace!("sub task {task} layer {id:?} '{}' dst {:?} origin {origin:?} -> local {x},{y} {w}x{h}; transform tx {} ty {} bounds {:?} clip {:?} parent {:?}", sn.name, p.dst, sn.transform.tx, sn.transform.ty, sn.bounds, sn.clip, sn.parent);
@@ -1468,6 +1926,7 @@ impl Presenter {
             }
         }
         if want.buffer != ap.buffer {
+            wtrace!("wl-attach task {task} layer {id:?} buffer {:?} (was {:?})", want.buffer, ap.buffer);
             c.request(surface, proto::wl_surface::req::ATTACH, vec![Value::Object(wl), Value::Int(0), Value::Int(0)])?;
             c.request(surface, proto::wl_surface::req::DAMAGE_BUFFER, vec![Value::Int(0), Value::Int(0), Value::Int(i32::MAX), Value::Int(i32::MAX)])?;
             if let Desired::Buffer(k, _) = d {
@@ -1484,11 +1943,194 @@ impl Presenter {
         Ok(sent)
     }
 
+    // ---- decorations ----------------------------------------------------------------------------------------------------
+
+    /// Brings the decoration subsurfaces (title bar, shadow ring) in line with the window: creates, repaints (only when something the picture
+    /// depends on changed) and removes them. They sit BELOW the toplevel's own surface, so the Android layers above it never interleave.
+    /// Returns true when anything was sent (the caller commits the parent: the subsurfaces are synchronized).
+    fn update_deco(&mut self, task: i32) -> Result<bool, Error> {
+        use std::hash::{Hash, Hasher};
+        let (frame, scale, bar, parent, bg) = {
+            let dark_cfg = self.cfg.dark;
+            let w = self.windows.get_mut(&task).unwrap();
+            let dark = w.info.dark.or(dark_cfg).unwrap_or(false);
+            // the background: what the app's theme resolved (its starting window shows it first), else the cached one of the package, else neutral
+            if let Some(c) = w.info.starting.as_ref().map(|s| s.content.background) {
+                w.bg = Some(c);
+            } else if w.bg.is_none() {
+                w.bg = w.info.background;
+            }
+            let bg = w.bg.unwrap_or(if dark { 0xFF1B_1B1F } else { 0xFFFC_FCFF }) | 0xFF00_0000;
+            let bar = BarState { title: w.info.title.clone(), active: w.states.activated, maximized: w.states.maximized, dark, hover: w.hover, pressed: w.pressed };
+            (w.frame(), w.scale120, bar, w.surface, bg)
+        };
+        let want: Vec<Piece> = frame.pieces();
+        let mut changed = false;
+        // pieces that went away
+        let gone: Vec<PieceKind> = self.windows[&task].deco_subs.iter().map(|d| d.kind).filter(|k| !want.iter().any(|p| p.kind == *k)).collect();
+        for k in gone {
+            let w = self.windows.get_mut(&task).unwrap();
+            if let Some(i) = w.deco_subs.iter().position(|d| d.kind == k) {
+                let d = w.deco_subs.remove(i);
+                self.destroy_deco_sub(task, d)?;
+                changed = true;
+            }
+        }
+        for piece in want {
+            if !self.windows[&task].deco_subs.iter().any(|d| d.kind == piece.kind) {
+                let g = &self.g;
+                let c = &mut self.conn;
+                let surface = c.create(g.compositor, proto::wl_compositor::req::CREATE_SURFACE, &proto::wl_surface::INTERFACE, |i| vec![Value::NewId(i)])?;
+                let subsurface = c.create(g.subcompositor, proto::wl_subcompositor::req::GET_SUBSURFACE, &proto::wl_subsurface::INTERFACE, |i| vec![Value::NewId(i), Value::Object(surface), Value::Object(parent)])?;
+                let viewport = c.create(g.viewporter, proto::wp_viewporter::req::GET_VIEWPORT, &proto::wp_viewport::INTERFACE, |i| vec![Value::NewId(i), Value::Object(surface)])?;
+                c.request(subsurface, proto::wl_subsurface::req::PLACE_BELOW, vec![Value::Object(parent)])?;
+                self.windows.get_mut(&task).unwrap().deco_subs.push(DecoSub { kind: piece.kind, surface, subsurface, viewport, buffer: 0, retired: None, key: 0, rect: decor::Rect::default(), input: None });
+            }
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (piece.rect.x0, piece.rect.y0, piece.rect.x1, piece.rect.y1, piece.input.map(|r| (r.x0, r.y0, r.x1, r.y1)), scale).hash(&mut h);
+            (bar.active, bar.dark, bar.maximized).hash(&mut h);
+            if piece.kind == PieceKind::Bar {
+                (&bar.title, bar.hover, bar.pressed, frame.buttons()).hash(&mut h);
+            }
+            if piece.kind == PieceKind::Fill {
+                bg.hash(&mut h);
+            }
+            let key = h.finish();
+            let d = self.windows[&task].deco_subs.iter().find(|d| d.kind == piece.kind).unwrap();
+            if d.key == key && d.buffer != 0 {
+                continue;
+            }
+            let (surface, subsurface, viewport, old_rect, old_input, old_buffer) = (d.surface, d.subsurface, d.viewport, d.rect, d.input, d.buffer);
+            let pm = match piece.kind {
+                PieceKind::Bar => decor::paint_bar(&frame, &bar, scale),
+                PieceKind::Fill => {
+                    let mut pm = decor::Pixmap::new(1, 1);
+                    pm.data[0] = bg;
+                    pm
+                }
+                _ => decor::paint_shadow(&frame, &piece, bar.active, bar.dark, scale),
+            };
+            let buf = self.make_shm_buffer(&pm)?;
+            self.roles.insert(buf, Role::DecoBuf(task, piece.kind));
+            let c = &mut self.conn;
+            if (piece.rect.x0, piece.rect.y0) != (old_rect.x0, old_rect.y0) || old_buffer == 0 {
+                c.request(subsurface, proto::wl_subsurface::req::SET_POSITION, vec![Value::Int(piece.rect.x0), Value::Int(piece.rect.y0)])?;
+            }
+            c.request(viewport, proto::wp_viewport::req::SET_DESTINATION, vec![Value::Int(piece.rect.w()), Value::Int(piece.rect.h())])?;
+            if piece.input != old_input || old_buffer == 0 {
+                // the bar takes no input of its own (the toplevel's surface does); the ring takes the outer resize border
+                let region = c.create(self.g.compositor, proto::wl_compositor::req::CREATE_REGION, &proto::wl_region::INTERFACE, |i| vec![Value::NewId(i)])?;
+                if let Some(r) = piece.input {
+                    c.request(region, proto::wl_region::req::ADD, vec![Value::Int(r.x0 - piece.rect.x0), Value::Int(r.y0 - piece.rect.y0), Value::Int(r.w()), Value::Int(r.h())])?;
+                }
+                c.request(surface, proto::wl_surface::req::SET_INPUT_REGION, vec![Value::Object(region)])?;
+                c.request(region, proto::wl_region::req::DESTROY, vec![])?;
+            }
+            c.request(surface, proto::wl_surface::req::ATTACH, vec![Value::Object(buf), Value::Int(0), Value::Int(0)])?;
+            c.request(surface, proto::wl_surface::req::DAMAGE_BUFFER, vec![Value::Int(0), Value::Int(0), Value::Int(i32::MAX), Value::Int(i32::MAX)])?;
+            c.request(surface, proto::wl_surface::req::COMMIT, vec![])?;
+            let mut stale = None;
+            {
+                let w = self.windows.get_mut(&task).unwrap();
+                let d = w.deco_subs.iter_mut().find(|d| d.kind == piece.kind).unwrap();
+                // the compositor may still read the previous buffer until it says so: it is destroyed on its release (or one repaint later)
+                if d.buffer != 0 {
+                    stale = d.retired.replace(d.buffer);
+                }
+                d.buffer = buf;
+                d.key = key;
+                d.rect = piece.rect;
+                d.input = piece.input;
+            }
+            if let Some(b) = stale {
+                self.roles.remove(&b);
+                self.conn.request(b, proto::wl_buffer::req::DESTROY, vec![])?;
+            }
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    fn destroy_deco_sub(&mut self, _task: i32, d: DecoSub) -> Result<(), Error> {
+        let c = &mut self.conn;
+        c.request(d.viewport, proto::wp_viewport::req::DESTROY, vec![])?;
+        c.request(d.subsurface, proto::wl_subsurface::req::DESTROY, vec![])?;
+        c.request(d.surface, proto::wl_surface::req::DESTROY, vec![])?;
+        for b in [Some(d.buffer), d.retired].into_iter().flatten().filter(|b| *b != 0) {
+            self.roles.remove(&b);
+            self.conn.request(b, proto::wl_buffer::req::DESTROY, vec![])?;
+        }
+        Ok(())
+    }
+
+    /// A `wl_shm` ARGB8888 buffer holding `pm` (premultiplied).
+    fn make_shm_buffer(&mut self, pm: &decor::Pixmap) -> Result<u32, Error> {
+        let bytes = pm.bytes();
+        let fd = memfd_with(&bytes).map_err(Error::Io)?;
+        let shm = self.g.shm;
+        let c = &mut self.conn;
+        let pool = c.create(shm, proto::wl_shm::req::CREATE_POOL, &proto::wl_shm_pool::INTERFACE, |id| vec![Value::NewId(id), Value::Fd(fd), Value::Int(bytes.len() as i32)])?;
+        let buf = c.create(pool, proto::wl_shm_pool::req::CREATE_BUFFER, &proto::wl_buffer::INTERFACE, |id| vec![Value::NewId(id), Value::Int(0), Value::Int(pm.w), Value::Int(pm.h), Value::Int(pm.w * 4), Value::Uint(0)])?;
+        c.request(pool, proto::wl_shm_pool::req::DESTROY, vec![])?;
+        Ok(buf)
+    }
+
+    /// `xdg_toplevel_icon_v1`: the window's icon (a name the icon theme may know, and the app's own picture when we have it).
+    fn set_window_icon(&mut self, task: i32) -> Result<(), Error> {
+        let Some(mgr) = self.g.icon_mgr else { return Ok(()) };
+        let (top, info, same) = match self.windows.get(&task) {
+            Some(w) if w.wired() && self.up && w.toplevel != 0 => {
+                let key = w.info.icon.clone().unwrap_or_else(|| Arc::new(IconImage { size: 0, rgba: vec![] }));
+                (w.toplevel, w.info.clone(), w.icon_key.as_ref() == Some(&key))
+            }
+            _ => return Ok(()),
+        };
+        if same {
+            return Ok(());
+        }
+        let icon = self.conn.create(mgr, proto::xdg_toplevel_icon_manager_v1::req::CREATE_ICON, &proto::xdg_toplevel_icon_v1::INTERFACE, |id| vec![Value::NewId(id)])?;
+        self.conn.request(icon, proto::xdg_toplevel_icon_v1::req::SET_NAME, vec![Value::str(&info.app_id())])?;
+        let mut bufs = vec![];
+        if let Some(img) = &info.icon {
+            // straight RGBA -> premultiplied ARGB8888
+            let n = (img.size * img.size) as usize;
+            if img.size > 0 && img.rgba.len() >= n * 4 {
+                let mut pm = decor::Pixmap::new(img.size, img.size);
+                for (i, px) in img.rgba.chunks_exact(4).take(n).enumerate() {
+                    let a = px[3] as u32;
+                    let m = |c: u8| (c as u32 * a + 127) / 255;
+                    pm.data[i] = (a << 24) | (m(px[0]) << 16) | (m(px[1]) << 8) | m(px[2]);
+                }
+                let b = self.make_shm_buffer(&pm)?;
+                self.conn.request(icon, proto::xdg_toplevel_icon_v1::req::ADD_BUFFER, vec![Value::Object(b), Value::Int(1)])?;
+                bufs.push(b);
+            }
+        }
+        self.conn.request(mgr, proto::xdg_toplevel_icon_manager_v1::req::SET_ICON, vec![Value::Object(top), Value::Object(icon)])?;
+        self.conn.request(icon, proto::xdg_toplevel_icon_v1::req::DESTROY, vec![])?;
+        // the compositor copies what it needs when the icon is set
+        for b in bufs {
+            self.conn.request(b, proto::wl_buffer::req::DESTROY, vec![])?;
+        }
+        let w = self.windows.get_mut(&task).unwrap();
+        w.icon_key = Some(info.icon.clone().unwrap_or_else(|| Arc::new(IconImage { size: 0, rgba: vec![] })));
+        Ok(())
+    }
+
     // ---- buffers on the wire -----------------------------------------------------------------------------------
 
     fn ensure_wl_buffer(&mut self, key: BufKey) -> Option<u32> {
-        let r = self.bufs.get(&key)?;
+        let r = self.bufs.get_mut(&key)?;
         if let Some(w) = r.wl {
+            if r.conv_dirty {
+                if let Some(c) = &r.conv {
+                    let t0 = monotonic_ns();
+                    c.convert();   // the picture is new since the last conversion (rbsf latched the buffer again)
+                    self.stats.conv_ns += (monotonic_ns() - t0).max(0) as u64;
+                    self.stats.convs += 1;
+                }
+                r.conv_dirty = false;
+            }
             return Some(w);
         }
         if r.failed {
@@ -1522,6 +2164,29 @@ impl Presenter {
         let fd0 = h.fds.get(desc.planes[0].fd_index).ok_or("plane without fd")?;
         let looks_like_memfd = fd_kind(fd0.as_raw_fd()).starts_with("/memfd:");
         let dmabuf_ok = self.g.dmabuf.is_some() && self.dmabuf_supports(desc.drm_fourcc, desc.modifier);
+        // YUV buffers. NV12 (what the hardware decoder's zero-copy output and every Android video surface is) goes to the compositor as it is: the
+        // compositor converts it on the GPU (wlr_render_pass_add_texture colour encoding/range). A CPU conversion here costs 4-16 ms per picture and
+        // serialises every video layer on this thread (measured: 40 % of a core for one 720x720 preview at 30 fps; feed scrolling at 10-18 fps, the
+        // decoder waiting seconds for its output buffers). Three-plane YV12 / I420 (software decoders) cannot be imported by the compositor at all:
+        // those are converted here to XRGB. `RB_WL_YUV` (or the older RBWL_YUV; the guest environment only passes names starting with RB_):
+        //   unset  NV12 straight through, YV12 / I420 -> XRGB
+        //   cpu    everything converted to XRGB here (a compositor without the YCbCr colour options)
+        //   nv12   YV12 / I420 -> NV12 here (compositor converts)
+        //   raw    everything straight through
+        let yuv_mode = std::env::var("RB_WL_YUV").or_else(|_| std::env::var("RBWL_YUV")).unwrap_or_default();
+        let is3 = desc.planes.len() == 3 && (desc.drm_fourcc == crate::yuvconv::YVU420 || desc.drm_fourcc == crate::yuvconv::YUV420);
+        let is_nv12 = desc.planes.len() == 2 && desc.drm_fourcc == crate::yuvconv::NV12;
+        let convert_to = match (yuv_mode.as_str(), is3, is_nv12) {
+            ("raw", _, _) => None,
+            ("cpu", true, _) | ("cpu", _, true) => Some(crate::yuvconv::Out::Xrgb),
+            ("nv12", true, _) if !dmabuf_ok => Some(crate::yuvconv::Out::Nv12),
+            ("nv12", _, _) => None,
+            (_, true, _) => Some(crate::yuvconv::Out::Xrgb),
+            _ => None,
+        };
+        if let Some(out) = convert_to {
+            return self.import_yuv_converted(key, &gb, &desc, out);
+        }
         let use_dmabuf = match self.cfg.import {
             ImportPolicy::DmabufOnly => true,
             ImportPolicy::ShmOnly => false,
@@ -1539,6 +2204,49 @@ impl Presenter {
             self.stats.imports_shm += 1;
             Ok(b)
         }
+    }
+
+    fn import_yuv_converted(&mut self, key: BufKey, gb: &GraphicBuffer, desc: &DmabufDesc, out: crate::yuvconv::Out) -> Result<u32, String> {
+        use crate::yuvconv::{Conv, Out, NV12, XR24, YVU420};
+        let dmabuf = self.g.dmabuf.ok_or("no dmabuf")?;
+        let want = if out == Out::Xrgb { XR24 } else { NV12 };
+        if !self.dmabuf_supports(want, 0) {
+            return Err(format!("the compositor does not advertise {} (to convert {} to)", fourcc_str(want), fourcc_str(desc.drm_fourcc)));
+        }
+        let h = gb.handle.as_ref().ok_or("no native handle")?;
+        let p = &desc.planes;
+        // rbgralloc gives one fd per plane, all dups of the one object (offsets are inside it): plane 0's fd is the object
+        let fd0 = h.fds.get(p[0].fd_index).ok_or("plane without fd")?;
+        let len = fd_size(fd0.as_raw_fd()).max(0) as usize;
+        // the planes of the fourcc: Y, Cr, Cb (YVU420) or Y, Cb, Cr (YUV420); Conv wants Y, Cb, Cr
+        let pl = |i: usize| (p[i].offset as usize, p[i].stride as usize);
+        let semi = desc.planes.len() == 2;
+        let planes = if semi { [pl(0), pl(1), pl(1)] } else if desc.drm_fourcc == YVU420 { [pl(0), pl(2), pl(1)] } else { [pl(0), pl(1), pl(2)] };
+        let conv = Conv::new(fd0, len, desc.width as usize, desc.height as usize, planes, semi, out).map_err(|e| format!("YUV -> {}: {e}", fourcc_str(want)))?;
+        let t0 = monotonic_ns();
+        conv.convert();
+        self.stats.conv_ns += (monotonic_ns() - t0).max(0) as u64;
+        self.stats.convs += 1;
+        self.stats.conv_imports += 1;
+        let c = &mut self.conn;
+        let params = c.create(dmabuf, proto::zwp_linux_dmabuf_v1::req::CREATE_PARAMS, &proto::zwp_linux_buffer_params_v1::INTERFACE, |id| vec![Value::NewId(id)]).map_err(|e| e.to_string())?;
+        let dst_planes: Vec<(usize, usize)> = if out == Out::Xrgb { vec![(0, conv.dst_stride)] } else { vec![(0, conv.dst_stride), (conv.dst_uv_offset, conv.dst_stride)] };
+        for (i, (off, stride)) in dst_planes.iter().enumerate() {
+            let fd = conv.dst_fd.try_clone().map_err(|e| e.to_string())?;
+            c.request(params, proto::zwp_linux_buffer_params_v1::req::ADD, vec![Value::Fd(fd), Value::Uint(i as u32), Value::Uint(*off as u32), Value::Uint(*stride as u32), Value::Uint(0), Value::Uint(0)]).map_err(|e| e.to_string())?;
+        }
+        let buf = c
+            .create(params, proto::zwp_linux_buffer_params_v1::req::CREATE_IMMED, &proto::wl_buffer::INTERFACE, |id| {
+                vec![Value::NewId(id), Value::Int(desc.width as i32), Value::Int(desc.height as i32), Value::Uint(want), Value::Uint(0)]
+            })
+            .map_err(|e| e.to_string())?;
+        c.request(params, proto::zwp_linux_buffer_params_v1::req::DESTROY, vec![]).map_err(|e| e.to_string())?;
+        if let Some(r) = self.bufs.get_mut(&key) {
+            r.conv = Some(conv);
+            r.conv_dirty = false;
+        }
+        self.stats.imports_dmabuf += 1;
+        Ok(buf)
     }
 
     fn dmabuf_supports(&self, fourcc: u32, modifier: u64) -> bool {
@@ -1712,11 +2420,34 @@ impl Presenter {
         if let Some(s) = self.deferred_since {
             take(s + self.cfg.fence_timeout);
         }
+        for w in self.windows.values() {
+            if let Some(t) = w.report_due {
+                take(t);
+            }
+            if let Some(t) = w.splash_deadline {
+                take(t);
+            }
+        }
         d
     }
 
     pub fn on_timer(&mut self, now: Instant) {
         self.resume_deferred();
+        // the throttled sizes of windows being resized
+        let due: Vec<i32> = self.windows.iter().filter(|(_, w)| w.report_due.is_some_and(|t| t <= now)).map(|(t, _)| *t).collect();
+        for t in due {
+            self.report_size(t);
+        }
+        // a released splash whose app buffers never came goes after all
+        let late: Vec<i32> = self.windows.iter().filter(|(_, w)| w.splash_deadline.is_some_and(|t| t <= now)).map(|(t, _)| *t).collect();
+        for t in late {
+            if let Some(w) = self.windows.get_mut(&t) {
+                w.splash_deadline = None;
+                w.splash_forced_off = true;
+            }
+            let r = self.sync_window(t, None).map(|_| ());
+            self.check(r);
+        }
         if !self.vsync_wanted() {
             return;
         }
@@ -1807,6 +2538,10 @@ impl Presenter {
         if wtrace_on() && !matches!(ev.iface.name, "wl_pointer" | "wl_touch" | "wl_keyboard") {
             wtrace!("event {}#{} op {}", ev.iface.name, ev.object, ev.opcode);
         }
+        if wtrace_on() && ev.iface.name == "wl_touch" {
+            // down(serial, time, surface, id, x, y) up(serial, time, id) motion(time, id, x, y) frame cancel
+            wtrace!("wl_touch op {} (0 down 1 up 2 motion 3 frame 4 cancel) a0 {} a1 {} a2 {}", ev.opcode, ev.u32(0), ev.u32(1), ev.u32(2));
+        }
         match (ev.iface.name, ev.opcode) {
             ("xdg_wm_base", xdg_wm_base::ev::PING) => {
                 let wm = self.g.wm_base;
@@ -1839,6 +2574,18 @@ impl Presenter {
                     self.deps.closes.window_close(*t);
                 }
             }
+            ("zwlr_layer_surface_v1", zwlr_layer_surface_v1::ev::CONFIGURE) => {
+                if let Some(Role::Layer(t)) = role {
+                    let t = *t;
+                    self.on_layer_configure(t, ev.u32(0), ev.u32(1), ev.u32(2))?;
+                }
+            }
+            ("zwlr_layer_surface_v1", zwlr_layer_surface_v1::ev::CLOSED) => {
+                // the compositor took the overlay away (its output went): Android is told like for a closed window
+                if let Some(Role::Layer(t)) = role {
+                    self.deps.closes.window_close(*t);
+                }
+            }
             ("xdg_surface", xdg_surface::ev::CONFIGURE) => {
                 if let Some(Role::XdgSurface(t)) = role {
                     let t = *t;
@@ -1867,12 +2614,34 @@ impl Presenter {
                     self.rescale(t)?;
                 }
             }
-            ("wl_buffer", wl_buffer::ev::RELEASE) => {
-                if let Some(Role::Buffer(k)) = role {
+            ("zxdg_toplevel_decoration_v1", zxdg_toplevel_decoration_v1::ev::CONFIGURE) => {
+                if let Some(Role::Deco(t)) = role {
+                    let t = *t;
+                    if let Some(w) = self.windows.get_mut(&t) {
+                        w.srv_mode = Some(ev.u32(0));
+                    }
+                }
+            }
+            ("wl_buffer", wl_buffer::ev::RELEASE) => match role {
+                Some(Role::Buffer(k)) => {
                     let k = *k;
                     self.release_key(k);
                 }
-            }
+                Some(Role::PipChromeBuf(t)) => {
+                    let (t, b) = (*t, ev.object);
+                    self.pip_chrome_released(t, b)?;
+                }
+                Some(Role::DecoBuf(t, kind)) => {
+                    // a replaced decoration picture the compositor is done with
+                    let (t, kind, b) = (*t, *kind, ev.object);
+                    let retired = self.windows.get_mut(&t).and_then(|w| w.deco_subs.iter_mut().find(|d| d.kind == kind)).and_then(|d| if d.retired == Some(b) { d.retired.take() } else { None });
+                    if retired.is_some() {
+                        self.roles.remove(&b);
+                        self.conn.request(b, proto::wl_buffer::req::DESTROY, vec![])?;
+                    }
+                }
+                _ => {}
+            },
             ("wl_callback", wl_callback::ev::DONE) => self.on_callback_done(ev.object)?,
             ("wp_presentation_feedback", wp_presentation_feedback::ev::PRESENTED) => {
                 let secs = ((ev.u32(0) as u64) << 32) | ev.u32(1) as u64;
@@ -1924,6 +2693,7 @@ impl Presenter {
                     self.deps.outputs.output_changed(&o);
                 }
             }
+            (n, _) if crate::data::handles(n) => self.on_data_event(&ev)?,
             _ => self.on_input_event(&ev)?,
         }
         Ok(())
@@ -1935,16 +2705,73 @@ impl Presenter {
         self.windows.iter().find(|(_, w)| w.surface == surface && surface != 0).map(|(t, _)| *t)
     }
 
-    /// Window pixels of a surface-local fixed-point coordinate.
-    fn window_px(&self, task: i32, fx: f64) -> f32 {
-        let s = self.windows.get(&task).map_or(120, |w| w.scale120) as f64;
-        (fx * s / 120.0) as f32
+    /// End the group of touch events of `task` now (its `wl_touch.frame`), if it has events that no frame ended yet.
+    fn touch_flush(&mut self, task: i32) {
+        if self.inp.touch_pending.remove(&task) {
+            self.emit(task, 0, crate::input::InputEvent::TouchFrame);
+        }
     }
 
     fn emit(&self, task: i32, time: u32, e: crate::input::InputEvent) {
+        use crate::input::InputEvent as I;
+        if wtrace_on() && matches!(e, I::TouchDown { .. } | I::TouchMotion { .. } | I::TouchUp { .. } | I::TouchFrame | I::TouchCancel) {
+            wtrace!("emit task {task} {e:?}");
+        }
         if let Some(i) = &self.deps.input {
             i.input(task, time, e);
         }
+    }
+
+    // ---- clipboard and drag and drop (crate::data) ------------------------------------------------------------------------
+
+    pub fn set_data_channel(&mut self, tx: std::sync::mpsc::Sender<crate::runner::Cmd>, waker: Arc<crate::runner::Waker>) {
+        self.data.set_channel(tx, waker);
+    }
+
+    pub fn data_caps(&self) -> crate::data::DataCaps {
+        if self.up { self.data.caps } else { Default::default() }
+    }
+
+    /// The serial `wl_data_device.set_selection` is given: the latest input serial we have seen.
+    fn data_serial(&self) -> u32 {
+        self.inp.last_serial.max(self.inp.enter_serial)
+    }
+
+    /// A new input serial (button, key, touch): a selection that waited for one can be set.
+    fn data_serial_event(&mut self, serial: u32) -> Result<(), Error> {
+        self.inp.last_serial = serial;
+        self.data.serial_arrived(&mut self.conn, serial)
+    }
+
+    fn data_focus(&mut self, focused: bool) -> Result<(), Error> {
+        let (known, serial) = (self.inp.keyboard != 0, self.data_serial());
+        self.data.set_focus(&mut self.conn, focused, known, serial)
+    }
+
+    pub fn data_cmd(&mut self, c: crate::data::DataCmd) {
+        let serial = self.data_serial();
+        if !self.up {
+            // no compositor: a read fails, a set is dropped (the bridge sets again when the caps appear)
+            if let crate::data::DataCmd::Receive { reply, .. } = c {
+                let _ = reply.send(Err("no compositor".into()));
+            }
+            return;
+        }
+        let r = self.data.command(&mut self.conn, c, serial);
+        self.check(r);
+    }
+
+    fn on_data_event(&mut self, ev: &Event) -> Result<(), Error> {
+        // window geometry snapshot for the closures: (surface, task, scale120, bar height)
+        let snap: Vec<(u32, i32, u32, i32)> = self.windows.iter().map(|(t, w)| (w.surface, *t, w.scale120, w.frame().bar_h())).collect();
+        let task_of = |s: u32| snap.iter().find(|(surf, ..)| *surf == s && s != 0).map(|(_, t, ..)| *t);
+        let to_px = |t: i32, pos: (f64, f64)| {
+            let (s, bar) = snap.iter().find(|(_, tt, ..)| *tt == t).map_or((120, 0), |(_, _, s, b)| (*s, *b));
+            let k = s as f64 / 120.0;
+            ((pos.0 * k) as f32, ((pos.1 - bar as f64) * k) as f32)
+        };
+        let cx = crate::data::Ctx { task_of_surface: &task_of, to_px: &to_px, sink: self.deps.data.as_ref() };
+        self.data.on_event(&mut self.conn, ev, &cx)
     }
 
     fn on_input_event(&mut self, ev: &Event) -> Result<(), Error> {
@@ -1953,15 +2780,37 @@ impl Presenter {
         let fx = |i: usize| ev.args.get(i).and_then(Value::as_f64).unwrap_or(0.0);
         match (ev.iface.name, ev.opcode) {
             ("wl_seat", wl_seat::ev::CAPABILITIES) => {
+                if self.deps.input.is_none() {
+                    return Ok(()); // the seat is bound for the clipboard only
+                }
                 let caps = ev.u32(0);
                 let seat = ev.object;
                 if caps & wl_seat::capability::POINTER != 0 && self.inp.pointer == 0 {
                     let p = self.conn.create(seat, wl_seat::req::GET_POINTER, &wl_pointer::INTERFACE, |id| vec![Value::NewId(id)])?;
                     self.roles.insert(p, Role::Pointer);
                     self.inp.pointer = p;
+                    if let Some(m) = self.g.relative_mgr {
+                        // raw relative motion for a locked pointer
+                        self.inp.rel_obj = self.conn.create(m, zwp_relative_pointer_manager_v1::req::GET_RELATIVE_POINTER, &zwp_relative_pointer_v1::INTERFACE, |id| vec![Value::NewId(id), Value::Object(p)])?;
+                    }
+                    if let Some(m) = self.g.cursor_mgr {
+                        // the resize cursors of the client-side borders
+                        self.inp.cursor_dev = self.conn.create(m, wp_cursor_shape_manager_v1::req::GET_POINTER, &wp_cursor_shape_device_v1::INTERFACE, |id| vec![Value::NewId(id), Value::Object(p)])?;
+                    }
                 } else if caps & wl_seat::capability::POINTER == 0 && self.inp.pointer != 0 {
+                    self.unlock_pointer()?;
+                    self.cap.connection_lost();
+                    if self.inp.rel_obj != 0 {
+                        self.conn.request(self.inp.rel_obj, zwp_relative_pointer_v1::req::DESTROY, vec![])?;
+                        self.inp.rel_obj = 0;
+                    }
+                    if self.inp.cursor_dev != 0 {
+                        self.conn.request(self.inp.cursor_dev, wp_cursor_shape_device_v1::req::DESTROY, vec![])?;
+                        self.inp.cursor_dev = 0;
+                    }
                     self.roles.remove(&self.inp.pointer);
                     self.inp.pointer = 0;
+                    self.inp.ptr_hit = None;
                     if let Some(t) = self.inp.ptr_task.take() {
                         self.emit(t, 0, I::PointerLeave);
                     }
@@ -1996,32 +2845,44 @@ impl Presenter {
                 trace!("seat capabilities {caps:#x}");
             }
             ("wl_pointer", wl_pointer::ev::ENTER) => {
-                let Some(t) = self.task_of_surface(ev.u32(1)) else { return Ok(()) };
+                let Some((t, ox, oy)) = self.locate(ev.u32(1)) else { return Ok(()) };
                 self.inp.ptr_task = Some(t);
-                let (x, y) = (self.window_px(t, fx(2)), self.window_px(t, fx(3)));
-                self.emit(t, 0, I::PointerEnter { x, y });
+                self.inp.enter_serial = ev.u32(0);
+                self.inp.ptr_off = (ox, oy);
+                self.inp.cursor_shape = 0; // a new serial: the shape must be set again
+                self.inp.ptr_hit = None;
+                self.pointer_at(t, 0, (fx(2) + ox, fx(3) + oy))?;
+                self.cap_focus_event()?;
             }
             ("wl_pointer", wl_pointer::ev::LEAVE) => {
                 if let Some(t) = self.inp.ptr_task.take() {
-                    self.emit(t, 0, I::PointerLeave);
+                    if self.inp.ptr_hit == Some(Hit::Content) {
+                        self.emit(t, 0, I::PointerLeave);
+                    }
+                    self.inp.ptr_hit = None;
+                    self.inp.deco_press = None;
+                    self.set_hover(t, None, None)?;
+                    self.pip_pointer_left(t)?;
+                    self.cap_moved()?;
                 }
             }
             ("wl_pointer", wl_pointer::ev::MOTION) => {
                 if let Some(t) = self.inp.ptr_task {
-                    let (x, y) = (self.window_px(t, fx(1)), self.window_px(t, fx(2)));
-                    self.emit(t, ev.u32(0), I::PointerMotion { x, y });
+                    let (ox, oy) = self.inp.ptr_off;
+                    self.pointer_at(t, ev.u32(0), (fx(1) + ox, fx(2) + oy))?;
                 }
             }
             ("wl_pointer", wl_pointer::ev::BUTTON) => {
                 if let Some(t) = self.inp.ptr_task {
-                    self.emit(t, ev.u32(1), I::PointerButton { button: ev.u32(2), pressed: ev.u32(3) == wl_pointer::button_state::PRESSED });
+                    let pressed = ev.u32(3) == wl_pointer::button_state::PRESSED;
+                    self.pointer_button(t, ev.u32(0), ev.u32(1), ev.u32(2), pressed)?;
                 }
             }
             ("wl_pointer", wl_pointer::ev::AXIS) => {
                 let i = (ev.u32(1) == wl_pointer::axis::HORIZONTAL_SCROLL) as usize;
                 self.inp.axis.cont[i] += fx(2);
                 self.inp.axis.seen = true;
-                self.inp.axis_task = self.inp.ptr_task;
+                self.inp.axis_task = self.inp.ptr_task.filter(|_| self.inp.ptr_hit == Some(Hit::Content));
             }
             ("wl_pointer", wl_pointer::ev::AXIS_VALUE120) => {
                 let i = (ev.u32(0) == wl_pointer::axis::HORIZONTAL_SCROLL) as usize;
@@ -2038,27 +2899,50 @@ impl Presenter {
             }
             ("wl_pointer", wl_pointer::ev::AXIS_STOP) => self.inp.axis.seen = true,
             ("wl_pointer", wl_pointer::ev::FRAME) => {
-                if let (Some((v, h)), Some(t)) = (self.inp.axis.take(), self.inp.axis_task.or(self.inp.ptr_task)) {
-                    self.emit(t, 0, I::Scroll { v, h });
+                // the wheel over the title bar or a border is not the app's
+                let t = self.inp.ptr_task.filter(|_| self.inp.ptr_hit == Some(Hit::Content));
+                if let (Some((v, h)), Some(t)) = (self.inp.axis.take(), self.inp.axis_task.or(t)) {
+                    // a suspended capture: the wheel is the desktop's
+                    if !(self.cap.suspended() && self.cap.want() == Some(t)) {
+                        self.emit(t, 0, I::Scroll { v, h });
+                    }
                 }
+                self.inp.axis_task = None;
             }
             ("wl_keyboard", wl_keyboard::ev::KEYMAP) => {} // the fd is dropped with the event; scancodes are all we need
             ("wl_keyboard", wl_keyboard::ev::ENTER) => {
                 let Some(t) = self.task_of_surface(ev.u32(1)) else { return Ok(()) };
                 self.inp.kb_task = Some(t);
+                self.inp.last_serial = ev.u32(0);
+                self.data_focus(true)?;
                 let held = match ev.args.get(2) {
                     Some(Value::Array(a)) => a.chunks_exact(4).map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]])).collect(),
                     _ => vec![],
                 };
                 self.emit(t, 0, I::KeyboardEnter { held });
+                self.cap_focus_event()?;
             }
             ("wl_keyboard", wl_keyboard::ev::LEAVE) => {
                 if let Some(t) = self.inp.kb_task.take() {
                     self.emit(t, 0, I::KeyboardLeave);
                 }
+                self.inp.chord.reset();
+                self.cap_focus_event()?;
+                self.data_focus(false)?;
             }
             ("wl_keyboard", wl_keyboard::ev::KEY) => {
+                self.data_serial_event(ev.u32(0))?;
                 if let Some(t) = self.inp.kb_task {
+                    // the escape of a capture the app does not let go of: Ctrl+Alt+G
+                    let state = ev.u32(3);
+                    if state != wl_keyboard::key_state::REPEATED && self.inp.chord.key(ev.u32(2), state == wl_keyboard::key_state::PRESSED, self.cap.want() == Some(t)) {
+                        if state == wl_keyboard::key_state::PRESSED {
+                            let f = self.cap_facts();
+                            let acts = self.cap.suspend(f);
+                            self.cap_run(acts)?;
+                        }
+                        return Ok(());
+                    }
                     // state 2 (repeated, v10) is the compositor repeating: Android's dispatcher repeats by itself
                     match ev.u32(3) {
                         wl_keyboard::key_state::PRESSED => self.emit(t, ev.u32(1), I::Key { scancode: ev.u32(2), pressed: true }),
@@ -2068,43 +2952,111 @@ impl Presenter {
                 }
             }
             ("wl_touch", wl_touch::ev::DOWN) => {
-                let Some(t) = self.task_of_surface(ev.u32(2)) else { return Ok(()) };
+                let Some((t, ox, oy)) = self.locate(ev.u32(2)) else { return Ok(()) };
                 let id = ev.i32(3);
-                self.inp.touch_tasks.insert(id, t);
-                let (x, y) = (self.window_px(t, fx(4)), self.window_px(t, fx(5)));
-                self.emit(t, ev.u32(1), I::TouchDown { id, x, y });
+                let pos = (fx(4) + ox, fx(5) + oy);
+                self.data_serial_event(ev.u32(0))?;
+                if self.windows.get(&t).is_some_and(|w| w.pip.is_some()) {
+                    if let Some(c) = self.pip_touch_down(t, pos, ev.u32(0))? {
+                        self.inp.touch_pip.insert(id, (t, c));
+                    }
+                    return Ok(());
+                }
+                match self.hit_at(t, pos) {
+                    Hit::Content => {
+                        self.inp.touch_tasks.insert(id, t);
+                        let (x, y) = self.content_px(t, pos);
+                        self.emit(t, ev.u32(1), I::TouchDown { id, x, y });
+                        self.inp.touch_pending.insert(t);
+                    }
+                    h @ Hit::Title => {
+                        self.inp.touch_deco.insert(id, h);
+                        self.window_move(t, ev.u32(0))?;
+                    }
+                    h @ Hit::Resize(e) => {
+                        self.inp.touch_deco.insert(id, h);
+                        self.window_resize(t, ev.u32(0), e)?;
+                    }
+                    h @ Hit::Button(b) => {
+                        self.inp.touch_deco.insert(id, h);
+                        self.set_hover(t, Some(b), Some(b))?;
+                    }
+                    Hit::Outside => {}
+                }
             }
             ("wl_touch", wl_touch::ev::MOTION) => {
                 let id = ev.i32(1);
                 if let Some(t) = self.inp.touch_tasks.get(&id).copied() {
-                    let (x, y) = (self.window_px(t, fx(2)), self.window_px(t, fx(3)));
+                    let (x, y) = self.content_px(t, (fx(2), fx(3)));
                     self.emit(t, ev.u32(0), I::TouchMotion { id, x, y });
+                    self.inp.touch_pending.insert(t);
                 }
             }
             ("wl_touch", wl_touch::ev::UP) => {
                 let id = ev.i32(2);
+                if let Some((t, c)) = self.inp.touch_pip.remove(&id) {
+                    self.pip_touch_up(t, c)?;
+                    return Ok(());
+                }
                 if let Some(t) = self.inp.touch_tasks.remove(&id) {
+                    // events of this task that its frame has not flushed yet (a tap whose down and up share one frame, or a frame that
+                    // never came) are flushed before the up: the dispatcher must see the DOWN first
+                    self.touch_flush(t);
                     self.emit(t, ev.u32(1), I::TouchUp { id });
+                    self.inp.touch_pending.insert(t);
+                    // wlroots sends no `wl_touch.frame` after the LAST finger lifts (its frame goes to the clients that still have a
+                    // touch point), so the up would wait for the next touch's frame: seconds. Nothing is left on this window that
+                    // could group with it: it is complete.
+                    if !self.inp.touch_tasks.values().any(|x| *x == t) {
+                        self.touch_flush(t);
+                    }
+                } else if let Some(Hit::Button(b)) = self.inp.touch_deco.remove(&id) {
+                    // a tap on a title bar button: the button of the task that has the focus of this touch
+                    if let Some(t) = self.windows.iter().find(|(_, w)| w.pressed == Some(b)).map(|(t, _)| *t) {
+                        self.set_hover(t, None, None)?;
+                        self.button_action(t, b)?;
+                    }
+                } else {
+                    self.inp.touch_deco.remove(&id);
                 }
             }
             ("wl_touch", wl_touch::ev::FRAME) => {
-                let mut ts: Vec<i32> = self.inp.touch_tasks.values().copied().collect();
-                ts.sort_unstable();
-                ts.dedup();
+                // the tasks with fingers down AND the ones whose last finger lifted since the last frame
+                let ts: BTreeSet<i32> = self.inp.touch_tasks.values().copied().chain(std::mem::take(&mut self.inp.touch_pending)).collect();
                 for t in ts {
                     self.emit(t, 0, I::TouchFrame);
                 }
             }
             ("wl_touch", wl_touch::ev::CANCEL) => {
-                let mut ts: Vec<i32> = std::mem::take(&mut self.inp.touch_tasks).into_values().collect();
-                ts.sort_unstable();
-                ts.dedup();
+                let ts: BTreeSet<i32> = std::mem::take(&mut self.inp.touch_tasks).into_values().chain(std::mem::take(&mut self.inp.touch_pending)).collect();
                 for t in ts {
                     self.emit(t, 0, I::TouchCancel);
                 }
             }
+            ("zwp_relative_pointer_v1", zwp_relative_pointer_v1::ev::RELATIVE_MOTION) => {
+                // raw (unaccelerated) device movement of a locked pointer: what a game's mouse look wants, in Android window pixels
+                if let Some(t) = self.cap.want().filter(|t| self.cap.active(*t)) {
+                    let k = self.windows.get(&t).map_or(1.0, |w| w.scale120 as f64 / 120.0);
+                    let (dx, dy) = (fx(4) * k, fx(5) * k);
+                    let ms = ((((ev.u32(0) as u64) << 32) | ev.u32(1) as u64) / 1000) as u32;
+                    self.emit(t, ms, I::RelativeMotion { dx: dx as f32, dy: dy as f32 });
+                }
+            }
+            ("zwp_locked_pointer_v1", zwp_locked_pointer_v1::ev::LOCKED) => {
+                if ev.object == self.inp.lock_obj {
+                    let f = self.cap_facts();
+                    let acts = self.cap.locked(f);
+                    self.cap_run(acts)?;
+                }
+            }
+            ("zwp_locked_pointer_v1", zwp_locked_pointer_v1::ev::UNLOCKED) => {
+                if ev.object == self.inp.lock_obj {
+                    let acts = self.cap.unlocked();
+                    self.cap_run(acts)?;
+                }
+            }
             ("zwp_text_input_v3", zwp_text_input_v3::ev::ENTER) => {
-                if let Some(t) = self.task_of_surface(ev.u32(0)) {
+                if let Some(t) = self.task_of_surface(ev.u32(0)).filter(|_| self.cfg.text_input) {
                     self.inp.text_task = Some(t);
                     let ti = self.inp.text;
                     self.conn.request(ti, zwp_text_input_v3::req::ENABLE, vec![])?;
@@ -2137,6 +3089,210 @@ impl Presenter {
                 self.inp.text_commit = None;
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    // ---- client-side decorations: where the pointer is and what a press does ---------------------------------------------
+
+    /// The task and the window-coordinate offset of a surface of a window: the toplevel's own surface, or one of the decoration pieces (the
+    /// outer part of the resize border is a piece outside the geometry).
+    fn locate(&self, surface: u32) -> Option<(i32, f64, f64)> {
+        if surface == 0 {
+            return None;
+        }
+        for (t, w) in &self.windows {
+            if w.surface == surface {
+                return Some((*t, 0.0, 0.0));
+            }
+            if let Some(d) = w.deco_subs.iter().find(|d| d.surface == surface) {
+                return Some((*t, d.rect.x0 as f64, d.rect.y0 as f64));
+            }
+        }
+        None
+    }
+
+    fn hit_at(&self, task: i32, pos: (f64, f64)) -> Hit {
+        match self.windows.get(&task) {
+            Some(w) => w.frame().hit(pos.0.floor() as i32, pos.1.floor() as i32),
+            None => Hit::Outside,
+        }
+    }
+
+    /// Window coordinates (logical, fractional) -> Android window pixels of the content (below the bar).
+    fn content_px(&self, task: i32, pos: (f64, f64)) -> (f32, f32) {
+        let (s, bar) = self.windows.get(&task).map_or((120, 0), |w| (w.scale120, w.frame().bar_h()));
+        let k = s as f64 / 120.0;
+        ((pos.0 * k) as f32, ((pos.1 - bar as f64) * k) as f32)
+    }
+
+    /// The pointer is at `pos` (window coordinates) in `task`'s window: enters / leaves the Android content, hovers a button, picks the cursor.
+    fn pointer_at(&mut self, task: i32, time: u32, pos: (f64, f64)) -> Result<(), Error> {
+        use crate::input::InputEvent as I;
+        if self.windows.get(&task).is_some_and(|w| w.pip.is_some()) {
+            return self.pip_pointer_at(task, pos);
+        }
+        self.inp.ptr_pos = pos;
+        // a press that went down on the content keeps every event until all buttons are up (the implicit grab)
+        let hit = if self.inp.content_buttons > 0 { Hit::Content } else { self.hit_at(task, pos) };
+        let prev = self.inp.ptr_hit.replace(hit);
+        let (x, y) = self.content_px(task, pos);
+        if prev != Some(hit) {
+            if prev == Some(Hit::Content) {
+                self.emit(task, time, I::PointerLeave);
+            }
+            if hit == Hit::Content {
+                self.emit(task, time, I::PointerEnter { x, y });
+            }
+            let hover = if let Hit::Button(b) = hit { Some(b) } else { None };
+            self.set_hover(task, hover, None)?;
+            self.set_cursor(hit.cursor())?;
+            self.cap_moved()?;
+        } else if hit == Hit::Content {
+            let f = self.cap_facts();
+            if self.cap.relative_fallback(task, f) {
+                // no pointer lock in this compositor: the capture is carried by the positions (the pointer stops at the window's edge)
+                if let Some(l) = self.inp.cap_last.replace(pos) {
+                    let k = self.windows.get(&task).map_or(1.0, |w| w.scale120 as f64 / 120.0);
+                    self.emit(task, time, I::RelativeMotion { dx: ((pos.0 - l.0) * k) as f32, dy: ((pos.1 - l.1) * k) as f32 });
+                }
+            } else {
+                self.inp.cap_last = None;
+                self.emit(task, time, I::PointerMotion { x, y });
+            }
+        }
+        Ok(())
+    }
+
+    /// Hover (and optionally pressed) state of the title bar buttons; repaints the bar when it changed.
+    fn set_hover(&mut self, task: i32, hover: Option<Button>, pressed: Option<Button>) -> Result<(), Error> {
+        let Some(w) = self.windows.get_mut(&task) else { return Ok(()) };
+        if w.hover == hover && w.pressed == pressed {
+            return Ok(());
+        }
+        w.hover = hover;
+        w.pressed = pressed;
+        if w.csd && w.configured {
+            self.sync_window(task, None)?;
+        }
+        Ok(())
+    }
+
+    fn set_cursor(&mut self, shape: u32) -> Result<(), Error> {
+        if self.inp.cursor_dev == 0 || self.inp.enter_serial == 0 || self.inp.cursor_shape == shape {
+            return Ok(());
+        }
+        self.inp.cursor_shape = shape;
+        self.conn.request(self.inp.cursor_dev, proto::wp_cursor_shape_device_v1::req::SET_SHAPE, vec![Value::Uint(self.inp.enter_serial), Value::Uint(shape)])
+    }
+
+    fn pointer_button(&mut self, task: i32, serial: u32, time: u32, button: u32, pressed: bool) -> Result<(), Error> {
+        use crate::input::InputEvent as I;
+        const BTN_LEFT: u32 = 0x110;
+        const BTN_RIGHT: u32 = 0x111;
+        self.data_serial_event(serial)?;
+        if self.windows.get(&task).is_some_and(|w| w.pip.is_some()) {
+            self.pip_button(task, serial, button, pressed)?;
+            return Ok(());
+        }
+        let hit = self.inp.ptr_hit.unwrap_or(Hit::Content);
+        // a suspended capture: the press on the content takes the pointer again and is not the app's (nor is its release)
+        if pressed {
+            let f = self.cap_facts();
+            let (swallow, acts) = self.cap.press(task, hit == Hit::Content, f);
+            if swallow {
+                return self.cap_run(acts);
+            }
+        } else if self.cap.release() {
+            return Ok(());
+        }
+        if pressed {
+            if hit == Hit::Content || self.inp.content_buttons > 0 {
+                self.inp.content_buttons += 1;
+                self.emit(task, time, I::PointerButton { button, pressed: true });
+                return Ok(());
+            }
+            let (x, y) = self.inp.ptr_pos;
+            match (hit, button) {
+                (Hit::Title, BTN_LEFT) => {
+                    // a double click maximizes / restores, a press-and-drag moves
+                    let now = Instant::now();
+                    let double = self.inp.last_click.is_some_and(|(t, k, lx, ly)| k == task && now.duration_since(t) < Duration::from_millis(400) && (lx - x).abs() < 8.0 && (ly - y).abs() < 8.0);
+                    if double {
+                        self.inp.last_click = None;
+                        self.toggle_maximize(task)?;
+                    } else {
+                        self.inp.last_click = Some((now, task, x, y));
+                        self.window_move(task, serial)?;
+                    }
+                }
+                (Hit::Title, BTN_RIGHT) => {
+                    let top = self.windows[&task].toplevel;
+                    if let Some(seat) = self.g.seat.filter(|_| top != 0) {
+                        self.conn.request(top, proto::xdg_toplevel::req::SHOW_WINDOW_MENU, vec![Value::Object(seat), Value::Uint(serial), Value::Int(x.floor() as i32), Value::Int(y.floor() as i32)])?;
+                    }
+                }
+                (Hit::Resize(e), BTN_LEFT) => self.window_resize(task, serial, e)?,
+                (Hit::Button(b), BTN_LEFT) => {
+                    self.inp.deco_press = Some(hit);
+                    self.set_hover(task, Some(b), Some(b))?;
+                }
+                _ => {}
+            }
+        } else if self.inp.content_buttons > 0 {
+            self.inp.content_buttons -= 1;
+            self.emit(task, time, I::PointerButton { button, pressed: false });
+            if self.inp.content_buttons == 0 {
+                // the grab ended: the pointer may be somewhere else now
+                let pos = self.inp.ptr_pos;
+                self.pointer_at(task, time, pos)?;
+            }
+        } else if let Some(Hit::Button(b)) = self.inp.deco_press.take() {
+            if button == BTN_LEFT {
+                let still = self.inp.ptr_hit == Some(Hit::Button(b));
+                self.set_hover(task, still.then_some(b), None)?;
+                if still {
+                    self.button_action(task, b)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn window_move(&mut self, task: i32, serial: u32) -> Result<(), Error> {
+        let (Some(seat), Some(w)) = (self.g.seat, self.windows.get(&task)) else { return Ok(()) };
+        let top = w.toplevel;
+        trace!("task {task}: xdg_toplevel.move serial {serial}");
+        self.conn.request(top, proto::xdg_toplevel::req::MOVE, vec![Value::Object(seat), Value::Uint(serial)])
+    }
+
+    fn window_resize(&mut self, task: i32, serial: u32, edge: decor::Edge) -> Result<(), Error> {
+        let (Some(seat), Some(w)) = (self.g.seat, self.windows.get(&task)) else { return Ok(()) };
+        let top = w.toplevel;
+        trace!("task {task}: xdg_toplevel.resize serial {serial} edge {edge:?}");
+        self.conn.request(top, proto::xdg_toplevel::req::RESIZE, vec![Value::Object(seat), Value::Uint(serial), Value::Uint(edge.xdg())])
+    }
+
+    fn toggle_maximize(&mut self, task: i32) -> Result<(), Error> {
+        let Some(w) = self.windows.get(&task) else { return Ok(()) };
+        let (top, max) = (w.toplevel, w.states.maximized);
+        trace!("task {task}: {} maximized", if max { "unset" } else { "set" });
+        self.conn.request(top, if max { proto::xdg_toplevel::req::UNSET_MAXIMIZED } else { proto::xdg_toplevel::req::SET_MAXIMIZED }, vec![])
+    }
+
+    /// A title bar button was clicked.
+    fn button_action(&mut self, task: i32, b: Button) -> Result<(), Error> {
+        trace!("task {task}: title bar button {b:?}");
+        match b {
+            // the same as the compositor's own close request: finish the task, the app is stopped
+            Button::Close => self.deps.closes.window_close(task),
+            Button::Maximize => self.toggle_maximize(task)?,
+            Button::Minimize => {
+                if let Some(w) = self.windows.get(&task) {
+                    let top = w.toplevel;
+                    self.conn.request(top, proto::xdg_toplevel::req::SET_MINIMIZED, vec![])?;
+                }
+            }
         }
         Ok(())
     }
@@ -2196,6 +3352,8 @@ impl Presenter {
         if eff != w.scale120 {
             w.scale120 = eff;
             if w.configured {
+                // a picture-in-picture window keeps the pixel size Android gave it: its logical size follows the scale
+                self.pip_resize(t)?;
                 self.report_size(t);
                 self.sync_window(t, None)?;
             }
@@ -2205,32 +3363,82 @@ impl Presenter {
 
     fn report_size(&mut self, task: i32) {
         let Some(w) = self.windows.get_mut(&task) else { return };
-        let size = WindowSize { width_px: to_pixels(w.logical.0, w.scale120), height_px: to_pixels(w.logical.1, w.scale120), scale120: w.scale120, states: w.pend_states };
+        w.report_due = None;
+        w.last_report_at = Some(Instant::now());
+        let size = WindowSize { width_px: to_pixels(w.logical.0, w.scale120), height_px: to_pixels(w.logical.1, w.scale120), scale120: w.scale120, states: w.states };
         if w.reported != Some(size) {
             w.reported = Some(size);
             self.deps.sizes.window_size(task, size);
         }
     }
 
+    /// Hands the window's size to Android now, or, while the user drags an edge, at most every `Config::resize_interval` (the last size of
+    /// the drag always arrives: a timer, `next_deadline`). The picture Android has stays 1:1 meanwhile (never stretched).
+    fn report_size_throttled(&mut self, task: i32) {
+        let interval = self.cfg.resize_interval;
+        let Some(w) = self.windows.get_mut(&task) else { return };
+        let dragging = w.states.resizing && !w.states.fullscreen && self.deps.input.is_some();
+        match (dragging, w.last_report_at) {
+            (true, Some(t)) if t.elapsed() < interval => w.report_due = Some(t + interval),
+            _ => self.report_size(task),
+        }
+    }
+
+    /// Whether we draw the title bar and the borders of a window, given what the compositor said about decorations.
+    fn resolve_csd(&self, srv_mode: Option<u32>, has_deco_object: bool) -> bool {
+        // the phone's shell draws its own chrome and owns the input: only desktop windows are decorated
+        if self.deps.input.is_none() {
+            return false;
+        }
+        match self.cfg.decoration {
+            DecorationPref::None | DecorationPref::Server => false,
+            DecorationPref::Client => true,
+            DecorationPref::Auto => !has_deco_object || srv_mode == Some(proto::zxdg_toplevel_decoration_v1::mode::CLIENT_SIDE),
+        }
+    }
+
     fn on_configure(&mut self, task: i32) -> Result<(), Error> {
-        let default = self.cfg.default_window_size;
+        if self.windows.get(&task).is_some_and(|w| w.pip.is_some()) {
+            return self.on_configure_pip(task);
+        }
+        let default = self.windows.get(&task).and_then(|w| w.info.initial_size).map(decor::clamp_content).unwrap_or(self.cfg.default_window_size);
         let scale_override = self.cfg.scale_override;
+        let desktop = self.deps.input.is_some();
+        let csd = match self.windows.get(&task) {
+            Some(w) => self.resolve_csd(w.srv_mode, w.deco != 0),
+            None => return Ok(()),
+        };
+        let limits;
         {
             let Some(w) = self.windows.get_mut(&task) else { return Ok(()) };
+            w.states = w.pend_states;
+            if w.csd != csd || !w.configured {
+                trace!("task {task}: client-side decorations {csd} (compositor mode {:?}, preference {:?})", w.srv_mode, self.cfg.decoration);
+            }
+            w.csd = csd;
+            // the configure size is the window geometry: the content plus the title bar when we draw one
+            let bar = w.frame().bar_h();
             let (pw, ph) = w.pend_size;
-            w.logical = if pw > 0 && ph > 0 {
-                (pw, ph)
-            } else if w.logical.0 > 0 {
-                w.logical
-            } else {
-                default
-            };
+            let kept = if w.logical.0 > 0 { w.logical } else { default };
+            let content = if pw > 0 && ph > 0 { decor::content_from_geometry((pw, ph), bar).unwrap_or(kept) } else { kept };
+            w.logical = content;
             if let Some(s) = scale_override {
                 w.scale120 = s;
             }
             w.configured = true;
+            limits = (desktop && w.limits != Some(bar)).then_some(bar);
+            if limits.is_some() {
+                w.limits = Some(bar);
+            }
         }
-        self.report_size(task);
+        if let Some(bar) = limits {
+            // a window is not usable below 320 dp wide and absurd above a few thousand pixels (the size is the window geometry: bar included)
+            let top = self.windows[&task].toplevel;
+            let (mn, mx) = (decor::MIN_CONTENT, decor::MAX_CONTENT);
+            self.conn.request(top, proto::xdg_toplevel::req::SET_MIN_SIZE, vec![Value::Int(mn.0), Value::Int(mn.1 + bar)])?;
+            self.conn.request(top, proto::xdg_toplevel::req::SET_MAX_SIZE, vec![Value::Int(mx.0), Value::Int(mx.1 + bar)])?;
+        }
+        self.report_size_throttled(task);
         let committed = self.sync_window(task, None)?;
         if !committed {
             // the ack must be followed by a commit even when nothing else changed (xdg_surface.ack_configure)
@@ -2255,6 +3463,9 @@ impl Presenter {
 /// The window scale (x120) from the last fractional (`frac120`) and integer (`int_scale`) announcements (0 = none yet); `current` when there is
 /// none. The fractional value wins while it agrees with the integer one (`ceil(frac) == int`, as mutter and KWin send them together); when
 /// they disagree the fractional one is stale (wlroots / sway announce a scale change only through `preferred_buffer_scale`).
+/// How long a splash whose activity has drawn waits for the activity's own buffers to reach the compositor.
+const SPLASH_RELEASE_WAIT: Duration = Duration::from_secs(3);
+
 pub fn effective_scale(frac120: u32, int_scale: u32, current: u32) -> u32 {
     match (frac120, int_scale) {
         (0, 0) => current,

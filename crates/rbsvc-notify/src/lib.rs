@@ -161,6 +161,10 @@ impl NotifyServer {
     pub fn on_package_removed(&self, pkg: &str, uid: i32, user_id: i32) {
         self.shared.with_core(|svc, _, host| svc.on_package_removed(host, pkg, uid, user_id));
     }
+    /// `ACTION_PACKAGE_RESTARTED`: the package was force-stopped; its notifications are cancelled.
+    pub fn on_package_restarted(&self, pkg: &str, user_id: i32) {
+        self.shared.with_core(|svc, _, host| svc.on_package_restarted(host, pkg, user_id));
+    }
     pub fn on_user_stopped(&self, user_id: i32) {
         self.shared.with_core(|svc, _, host| svc.on_user_stopped(host, user_id));
     }

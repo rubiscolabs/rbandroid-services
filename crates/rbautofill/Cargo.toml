@@ -1,0 +1,10 @@
+[package]
+name = "rbautofill"
+description = "Functional core of Android 16 QPR2's AutofillManagerService + CredentialManagerService for Rubisco, with the Rubisco credential-provider model."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# std only (like rbime): no binder, no threads, no clock of its own. The binder adapter is rbsvc-autofill, the D-Bus side is rbshell.
+[dependencies]

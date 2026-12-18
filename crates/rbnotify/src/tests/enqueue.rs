@@ -759,6 +759,20 @@ fn package_removal_cancels_everything_and_forgets_settings() {
 }
 
 #[test]
+fn a_force_stopped_package_loses_its_notifications_but_keeps_its_settings() {
+    let (mut s, mut h) = setup();
+    post(&mut s, &mut h, 1, notif("default", "x"));
+    post(&mut s, &mut h, 2, notif("default", "y"));
+    h.take();
+    s.on_package_restarted(&mut h, "com.a", 0);
+    assert!(s.posted_keys().is_empty());
+    assert_eq!(removed_events(&h).len(), 2);
+    assert!(removed_events(&h).iter().all(|(_, r)| *r == REASON_PACKAGE_CHANGED));
+    let chans = s.get_notification_channels_for_package(&mut h, SHELL, "com.a", APP_A_UID, false).unwrap();
+    assert!(!chans.is_empty(), "the channels stay: {chans:?}");
+}
+
+#[test]
 fn clear_data_requires_system_and_drops_notifications() {
     let (mut s, mut h) = setup();
     post(&mut s, &mut h, 1, notif("default", "x"));

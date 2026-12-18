@@ -1,0 +1,57 @@
+#!/bin/bash
+# Development stand-in for `rbandroid` on the phone while only the rbandroid-ng SANDBOX runs (no shell bridge, no D-Bus Apps object yet):
+# it talks to the running sandbox through stage 9's command file (/out/cmd, crates/rbinit/src/stage8.rs `stage9`) and reads the answers from the
+# sandbox's log. Installed by tools/phone/deploy.sh as ~/rbandroid-ng/bin/rbandroid (the real one is rbam, `rbandroid` with the Rust program, docs/core/rbshell.md).
+#
+#   rbandroid launch PKG[/CLASS]      starts the app's launcher activity; exit status = rbtest's (0 = started)
+#   rbandroid close|stop PKG          force-stop
+#   rbandroid install FILE.apk        copies the APK next to the others (~/rbandroid-ng/apks) and installs it through the package installer
+#   rbandroid installed PKG           exit 0 when the package is installed (rbpm-install info; `pm` is not served by rbserver)
+#   rbandroid shell -- CMD...         runs CMD in Android's shell as the shell uid; prints its output, exit status = its own
+#   rbandroid status                  prints `running` (exit 0) when the sandbox is up
+#   rbandroid rotation DEG            accepted, no effect (Android's display is the compositor window's; the shell's rotation file is not read by the sandbox yet)
+set -u
+base=${RBNG_BASE:-$(cd "$(dirname "$0")/.." && pwd)}
+rt=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+run=${RBNG_RUN:-$rt/rbandroid-ng}
+log=$run/sandbox.log
+cmdf=$run/out/cmd
+up() { [ -f "$cmdf" ] && pgrep -u "$(id -u)" -f 'bin/rbinit boot --stage 9' >/dev/null; }
+up || { echo "rbandroid: the sandbox is not running (tools/phone/start.sh)" >&2; exit 3; }
+send() { printf '%s\n' "$*" >> "$cmdf"; }
+lines() { wc -l < "$log"; }
+# wait for a log line matching ERE $2 after line $1, up to $3 seconds; prints it
+waitfor() { local from=$1 re=$2 t=${3:-120} i=0 l; while [ $i -lt $((t * 5)) ]; do l=$(tail -n +"$((from + 1))" "$log" | grep -m1 -E "$re" || true); [ -n "$l" ] && { echo "$l"; return 0; }; sleep 0.2; i=$((i + 1)); done; return 1; }
+case ${1:-} in
+launch)
+	pkg=${2:?launch PKG}; n=$(lines); send launch "$pkg"
+	l=$(waitfor "$n" "SHOW launch ${pkg//./\\.}: rc [0-9-]+" 180) || { echo "rbandroid: no answer for launch $pkg (see $log)" >&2; exit 4; }
+	echo "$l"; rc=${l##*: rc }; rc=${rc%% *}; exit "${rc:-1}" ;;
+close|stop|force-stop)
+	send stop "${2:?close PKG}"; echo "closed ${2}" ;;
+install)
+	f=${2:?install FILE}; b=$(basename "$f"); mkdir -p "$base/apks"; [ "$(readlink -f "$f")" = "$(readlink -f "$base/apks/$b")" ] || cp -f "$f" "$base/apks/$b"
+	n=$(lines); send install "/rbs/ext/$b"
+	l=$(waitfor "$n" "SHOW install /rbs/ext/${b//./\\.}: rc [0-9-]+" 600) || { echo "rbandroid: no answer for install $b (see $log)" >&2; exit 4; }
+	echo "$l"; rc=${l##*: rc }; rc=${rc%% *}; exit "${rc:-1}" ;;
+installed)
+	# `pm`/`cmd package` shell commands are not served by rbserver (docs/SYSTEM.md): ask the installer tool (rbpm-install info PKG), exit 0 = installed
+	pkg=${2:?installed PKG}; id=rb$$_$RANDOM; n=$(lines); send inst "$id" info "$pkg"
+	l=$(waitfor "$n" "BENCH-CMD $id " 60) || { echo "rbandroid: installed: no answer (see $log)" >&2; exit 4; }
+	rc=${l##*rc=}; [ "${rc:-1}" = 0 ] && echo "$pkg installed" || echo "$pkg not installed"; exit "${rc:-1}" ;;
+shell)
+	shift; [ "${1:-}" = -- ] && shift; [ $# -gt 0 ] || exit 2
+	if [ "$1" = sh ] && [ "${2:-}" = -c ]; then c=$3; else c="$*"; fi
+	id=rb$$_$RANDOM; n=$(lines)
+	# `input ...` (rbdev's typing and keys) goes to rbtest's input injector, not the `input` binary (it needs `cmd input`, which rbserver does not serve)
+	case $c in
+	"input keyevent "*) send input "$id" key "${c#input keyevent }" ;;
+	"input "*) send input "$id" "${c#input }" ;;
+	*) send sh "$id" "$c" ;;
+	esac
+	waitfor "$n" "BENCH-CMD $id " 120 >"$run/.sh-$$" 2>/dev/null || { echo "rbandroid: shell timed out (see $log)" >&2; rm -f "$run/.sh-$$"; exit 4; }
+	tail -n +"$((n + 1))" "$log" | sed -n "s/^BENCH-OUT $id //p"; l=$(cat "$run/.sh-$$"); rm -f "$run/.sh-$$"; rc=${l##*rc=}; exit "${rc:-1}" ;;
+status) echo running ;;
+rotation) echo "rotation ${2:-?}: ignored by the sandbox (dev)" ;;
+*) sed -n '2,13p' "$0"; exit 2 ;;
+esac

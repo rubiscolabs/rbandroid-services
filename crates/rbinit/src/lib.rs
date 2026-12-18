@@ -8,13 +8,19 @@
 
 pub mod aid;
 pub mod android_fs;
+pub mod audio;
 pub mod boot;
+pub mod bridge;
+pub mod camera;
+pub mod ctl;
 pub mod gfx;
+pub mod identity;
 pub mod logd;
 pub mod net;
 pub mod rc;
 pub mod smtrace;
 pub mod stage5;
 pub mod stage8;
+pub mod stage10;
 pub mod svc;
 pub mod sys;

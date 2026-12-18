@@ -244,6 +244,11 @@ pub fn app_info(a: &ci::ApplicationInfo) -> WApp {
             })
             .collect()
     });
+    // `PackageManagerService`: `ai.storageUuid = StorageManager.convert(volumeUuid)`: the internal volume is `StorageManager.UUID_DEFAULT`
+    // (41217664-9172-527a-b3d5-edabb50a7d69); null made `Environment.getDataDePackageDirectoryForUser(ai.storageUuid, ..)` an NPE (CTS EnvironmentTest)
+    if a.volume_uuid.is_none() {
+        w.storage_uuid = Some((0x4121_7664_9172_527au64 as i64, 0xb3d5_edab_b50a_7d69u64 as i64));
+    }
     w.data_dir = a.data_dir.clone();
     w.device_protected_data_dir = a.device_protected_data_dir.clone();
     w.credential_protected_data_dir = a.credential_protected_data_dir.clone();
@@ -296,6 +301,7 @@ fn component(c: &ci::ComponentInfoBase) -> WComponent {
     w.process_name = Some(c.process_name.clone());
     w.split_name = c.split_name.clone();
     w.description_res = c.description_res;
+    w.attribution_tags = c.attribution_tags.as_ref().map(|v| v.iter().cloned().map(Some).collect());
     w.enabled = c.enabled;
     w.exported = c.exported;
     w.direct_boot_aware = c.direct_boot_aware;
@@ -370,8 +376,18 @@ pub fn instrumentation_info(i: &ci::InstrumentationInfo) -> WInstr {
     w.target_package = Some(i.target_package.clone());
     w.target_processes = i.target_processes.clone();
     w.source_dir = Some(i.source_dir.clone());
-    w.public_source_dir = Some(i.source_dir.clone());
+    w.public_source_dir = Some(if i.public_source_dir.is_empty() { i.source_dir.clone() } else { i.public_source_dir.clone() });
     w.data_dir = i.data_dir.clone();
+    w.device_protected_data_dir = i.device_protected_data_dir.clone();
+    w.credential_protected_data_dir = i.credential_protected_data_dir.clone();
+    w.primary_cpu_abi = i.primary_cpu_abi.clone();
+    w.secondary_cpu_abi = i.secondary_cpu_abi.clone();
+    w.native_library_dir = i.native_library_dir.clone();
+    if !i.split_names.is_empty() {
+        w.split_names = Some(i.split_names.iter().cloned().map(Some).collect());
+        w.split_source_dirs = Some(i.split_source_dirs.iter().cloned().map(Some).collect());
+        w.split_public_source_dirs = Some(i.split_source_dirs.iter().cloned().map(Some).collect());
+    }
     w.handle_profiling = i.handle_profiling;
     w.functional_test = i.functional_test;
     w

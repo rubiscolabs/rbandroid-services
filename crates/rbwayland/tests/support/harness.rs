@@ -219,6 +219,11 @@ impl Env {
     }
 
     pub fn with(opts: Opts, tweak: impl FnOnce(&mut Config)) -> Env {
+        Env::with_input(opts, tweak, None)
+    }
+
+    /// A desktop window environment: `input` set, so the window may get client-side decorations.
+    pub fn with_input(opts: Opts, tweak: impl FnOnce(&mut Config), input: Option<Arc<dyn rbwayland::InputSink>>) -> Env {
         let fake = Fake::start(opts);
         let mut cfg = Config::default().with_socket(fake.socket.clone());
         cfg.reconnect_interval = Some(Duration::from_millis(30));
@@ -228,7 +233,7 @@ impl Env {
         let windows = WindowRegistry::new();
         let rec = Arc::new(Rec::default());
         let (host, link) = rbwayland::channel().unwrap();
-        let deps = Deps { sf: sf.clone(), windows: windows.clone(), sizes: rec.clone(), closes: rec.clone(), outputs: rec.clone(), input: None };
+        let deps = Deps { sf: sf.clone(), windows: windows.clone(), sizes: rec.clone(), closes: rec.clone(), outputs: rec.clone(), input, data: None };
         let handle = link.spawn(cfg, deps).unwrap();
         assert!(handle.wait_status(Status::Up, Duration::from_secs(5)), "the dispatch thread did not connect");
         Env { fake, sf, host, handle, windows, rec, next_commit: 1 }

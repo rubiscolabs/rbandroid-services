@@ -138,6 +138,18 @@ pub enum PointerCaptureMode {
     Relative = 2,
 }
 
+impl PointerCaptureMode {
+    /// `android.os.PointerCaptureMode` of the binder call; `None` for a value the framework rejects (`InputManagerGlobal` throws first).
+    pub fn from_i32(v: i32) -> Option<PointerCaptureMode> {
+        match v {
+            0 => Some(PointerCaptureMode::Uncaptured),
+            1 => Some(PointerCaptureMode::Absolute),
+            2 => Some(PointerCaptureMode::Relative),
+            _ => None,
+        }
+    }
+}
+
 /// `PointerCaptureRequest`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PointerCaptureRequest {

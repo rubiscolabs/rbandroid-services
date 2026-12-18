@@ -141,6 +141,7 @@ impl TaskManager {
         t.attached = true;
         t.visible = to_top;
         self.mutations += 1;
+        self.keep_pinned_on_top();
     }
 
     /// `Task.removeIfPossible` for an emptied task: leaves the hierarchy; stays alive (dormant)
@@ -153,6 +154,7 @@ impl TaskManager {
         if (auto || !seen) && in_recents {
             self.recents_remove_task(tid, false);
         }
+        self.pinned_task_gone(tid);
         if attached {
             self.z_order.retain(|x| *x != tid);
             let t = self.task_mut(tid);
@@ -172,11 +174,21 @@ impl TaskManager {
         if !self.task(tid).attached {
             return;
         }
+        // The pinned task is always on top and cannot take focus (`moveFocusableActivityToTop`: not focusable).
+        if self.task(tid).pip.is_some() {
+            return;
+        }
+        // `Task.moveTaskToFront`: the activity of the task that was in front may enter PiP while it pauses
+        let front = self.focused_task();
+        if front != Some(tid) {
+            self.enable_enter_pip_on_task_switch(front, false);
+        }
         let was_top = self.z_order.last() == Some(&tid);
         let was_visible = self.task(tid).visible;
         if !was_top {
             self.z_order.retain(|x| *x != tid);
             self.z_order.push(tid);
+            self.keep_pinned_on_top();
         }
         let now = self.now;
         let t = self.task_mut(tid);
@@ -197,8 +209,16 @@ impl TaskManager {
         if !self.tasks.get(&tid).map(|t| t.attached).unwrap_or(false) {
             return false;
         }
+        // The pinned task cannot be sent to the back (it has its own close / expand).
+        if self.task(tid).pip.is_some() {
+            return false;
+        }
         self.user_leaving = true;
         self.forward = false;
+        // `Task.moveTaskToBack`: the top activity of the task going away may enter PiP while it pauses
+        if self.task(tid).visible {
+            self.enable_enter_pip_on_task_switch(Some(tid), false);
+        }
         self.z_order.retain(|x| *x != tid);
         self.z_order.insert(0, tid);
         self.task_mut(tid).visible = false;
@@ -219,7 +239,7 @@ impl TaskManager {
             if let Some(app) = self.app_of(a) {
                 if self.rec(a).state == ActivityState::Resumed {
                     // The client cycles through pause on its own; tell it explicitly.
-                    self.push(Effect::Pause { app, token: a, finishing: true, user_leaving: false, pause_immediately: true });
+                    self.push(Effect::Pause { app, token: a, finishing: true, user_leaving: false, pause_immediately: true, auto_entering_pip: false });
                 }
                 self.push(Effect::Destroy { app, token: a, finishing: true });
             }
@@ -330,7 +350,7 @@ impl TaskManager {
         }
     }
 
-    fn reparent_activity(&mut self, a: ActivityToken, to: TaskId, position: usize) {
+    pub(crate) fn reparent_activity(&mut self, a: ActivityToken, to: TaskId, position: usize) {
         let Some(from) = self.rec(a).task else { return };
         if from == to {
             return;
@@ -497,6 +517,8 @@ impl TaskManager {
             return;
         }
         t.in_remove_task = true;
+        // `Task.clearPinnedTaskIfNeed`
+        self.clear_pinned_child(tid);
         self.remove_activities(tid, reason);
         if remove_from_recents && self.tasks.contains_key(&tid) && self.task(tid).in_recents {
             self.recents_remove_task(tid, false);
@@ -549,6 +571,11 @@ impl TaskManager {
         if !self.task(tid).attached || self.top_running(tid).is_none() {
             return false;
         }
+        // Already the focused task and on top: nothing moves, nothing pauses, nobody is "leaving" (a desktop window raises its task on every
+        // pointer press; that must not look like a focus change to the app or its input method).
+        if self.focused_task() == Some(tid) && self.z_order.last() == Some(&tid) {
+            return true;
+        }
         self.user_leaving = flags & move_task::NO_USER_ACTION == 0;
         self.move_task_to_front_internal(tid, "moveTaskToFront");
         self.settle();
@@ -585,6 +612,10 @@ impl TaskManager {
             if !visible {
                 self.user_leaving = true;
                 self.forward = false;
+                // the shell hides the window of the user's app: it may enter PiP while it pauses
+                if self.task(task_id).pip.is_none() {
+                    self.enable_enter_pip_on_task_switch(Some(task_id), false);
+                }
             }
         }
         self.settle();
@@ -600,6 +631,7 @@ impl TaskManager {
         if rest != self.z_order {
             self.z_order = rest;
             self.mutations += 1;
+            self.keep_pinned_on_top();
             self.settle();
         }
     }
@@ -633,7 +665,7 @@ impl TaskManager {
         }
     }
 
-    fn apply_config_to_task(&mut self, tid: TaskId) {
+    pub(crate) fn apply_config_to_task(&mut self, tid: TaskId) {
         let acts: Vec<ActivityToken> = self.task(tid).activities.clone();
         for a in acts {
             if !self.records.contains_key(&a) || self.rec(a).finishing {
@@ -659,7 +691,8 @@ impl TaskManager {
                         let r = self.rec(a);
                         (r.results.iter().map(|p| p.info.clone()).collect(), r.new_intents.clone())
                     };
-                    let then = if st == ActivityState::Resumed {
+                    // an activity that is auto-entering PiP is still resumed as far as the client knows (its PauseActivityItem follows)
+                    let then = if st == ActivityState::Resumed || (st == ActivityState::Pausing && self.rec(a).auto_entering_pip) {
                         FinalState::Resume { is_forward: false, send_compat_fake_focus: false }
                     } else {
                         FinalState::Pause
@@ -683,6 +716,11 @@ impl TaskManager {
     /// Shell input: the window of `task` was resized / its windowing mode changed.
     pub fn set_task_configuration(&mut self, task_id: TaskId, config: Configuration) {
         let Some(t) = self.tasks.get_mut(&task_id) else { return };
+        let mut config = config;
+        if t.pip.is_some() {
+            // the shell resizing the PiP window does not change its windowing mode
+            config.windowing_mode = crate::pip::WINDOWING_MODE_PINNED;
+        }
         if t.config == config {
             return;
         }

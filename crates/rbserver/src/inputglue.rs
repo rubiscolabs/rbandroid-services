@@ -7,6 +7,13 @@
 //!   connection token (the binder of the `InputChannel` the app got).
 //! * After every change of the window set / focus the window list of the display is rebuilt from `rbwm` (top-most first,
 //!   frame, visibility) and handed to the dispatcher; focus follows `set_input_focus` (`FocusChanged` of the window manager).
+//! * **Pointer capture** (`View.requestPointerCapture`, SDL's relative mouse mode): `IInputManager.requestPointerCapture(token, mode)`
+//!   ([`InputGlue::request_pointer_capture`], called by the `input` face) reaches the dispatcher's capture state machine; its
+//!   `SetPointerCapture` effect is what `InputReader::setPointerCapture` is in AOSP: this glue is the "input source", it applies the
+//!   request and acknowledges it at once (`notify_pointer_capture_changed`, which makes the dispatcher send the window its `Capture`
+//!   input message = `onPointerCaptureChange`). What the source does is told to the observers ([`CaptureChange`]): the desktop link locks the
+//!   compositor's pointer and turns the mouse into a relative device, the device list flips the mouse to `SOURCE_MOUSE_RELATIVE`.
+//!   A focus change (dispatcher) or [`InputGlue::release_pointer_capture`] (the user's desktop took the focus away) ends it.
 //! * [`InputShell`] is the Rubisco shell's ingress as a binder service `com.rubisco.InputShell` (`com.rubisco.IInputShell`):
 //!   `injectTouch(action, x, y, timeNs)` (code 1), `injectKey(action, keyCode)` (2), `injectText(str)` (3, key events of the
 //!   characters). In production Wayland/libinput events enter the same way (`TouchAssembler`).
@@ -18,7 +25,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use rbbinder::{Parcel, Remotable, SpIBinder, StatusT};
 use rbinput::consts::*;
-use rbinput::dispatcher::{Dispatcher, FocusRequest};
+use rbinput::dispatcher::{Dispatcher, Effect, FocusRequest, PointerCaptureMode, PointerCaptureRequest};
 use rbinput::event::{NotifyKeyArgs, NotifyMotionArgs};
 use rbinput::transport::{InputChannel, Token};
 use rbinput::geom::Rect as IRect;
@@ -43,6 +50,10 @@ fn now_ns() -> i64 {
 }
 
 enum Cmd {
+    /// `requestPointerCapture(token, mode)` of an app
+    Capture { token: Token, mode: PointerCaptureMode },
+    /// the input source takes the capture away (the window lost the keyboard focus of the desktop)
+    ReleaseCapture,
     Add { token: Token, name: String, fd: std::os::fd::OwnedFd },
     Remove(Token),
     Windows { display: DisplayId, windows: Vec<WindowInfo>, focus: Option<(Token, String)> },
@@ -50,8 +61,41 @@ enum Cmd {
     Key(NotifyKeyArgs),
 }
 
+/// What the input source did about the pointer capture: `task` has it now (`None` = nobody).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureChange {
+    pub task: Option<i32>,
+    pub mode: PointerCaptureMode,
+}
+
+pub type CaptureObserver = Arc<dyn Fn(CaptureChange) + Send + Sync>;
+
+/// State shared with the dispatcher thread.
+struct Shared {
+    /// input channel token -> task of its window (rebuilt by [`InputGlue::refresh`])
+    tasks: Mutex<HashMap<u64, i32>>,
+    observers: Mutex<Vec<CaptureObserver>>,
+    /// the task that has the pointer capture (-1 = none)
+    captured: std::sync::atomic::AtomicI32,
+}
+
+/// The input source's side of `setPointerCapture`: what an `Effect::SetPointerCapture` changes. `task_of` maps the window's token to
+/// its task. Returns the change to announce (`None` when nothing changed for the observers).
+pub fn capture_effect(current: &mut Option<(Token, i32)>, request: PointerCaptureRequest, task_of: impl Fn(Token) -> Option<i32>) -> Option<CaptureChange> {
+    let new = match request.window.filter(|_| request.is_enable()) {
+        Some(w) => Some((w, task_of(w).unwrap_or(-1))),
+        None => None,
+    };
+    if *current == new {
+        return None;
+    }
+    *current = new;
+    Some(CaptureChange { task: new.map(|n| n.1).filter(|t| *t >= 0), mode: if new.is_some() { request.mode } else { PointerCaptureMode::Uncaptured } })
+}
+
 pub struct InputGlue {
     tx: Mutex<Sender<Cmd>>,
+    shared: Arc<Shared>,
     /// eventfd that wakes the dispatcher thread (it sleeps in `ppoll` on it, its channels and the dispatcher's next timer)
     wake: std::os::fd::OwnedFd,
     window: OnceLock<WindowService>,
@@ -59,6 +103,8 @@ pub struct InputGlue {
     focus: Mutex<Option<WindowId>>,
     display: (i32, i32),
     log: bool,
+    /// the device's safe area and the display's rotation (`--insets-profile`): the compositor's `ROTATION` frames end here
+    pub insets: OnceLock<Arc<crate::insetsglue::InsetsGlue>>,
 }
 
 #[derive(Clone)]
@@ -78,12 +124,36 @@ impl InputGlue {
         // SAFETY: just created, owned by nobody else.
         let wake = unsafe { std::os::fd::OwnedFd::from_raw_fd(efd) };
         let thread_wake = wake.try_clone().expect("dup eventfd");
-        std::thread::Builder::new().name("rbinput".into()).spawn(move || input_thread(rx, thread_wake, display, log)).expect("input thread");
-        Arc::new(InputGlue { tx: Mutex::new(tx), wake, window: OnceLock::new(), chans: Mutex::new(HashMap::new()), focus: Mutex::new(None), display, log })
+        let shared = Arc::new(Shared { tasks: Mutex::new(HashMap::new()), observers: Mutex::new(Vec::new()), captured: std::sync::atomic::AtomicI32::new(-1) });
+        let thread_shared = shared.clone();
+        std::thread::Builder::new().name("rbinput".into()).spawn(move || input_thread(rx, thread_wake, display, log, thread_shared)).expect("input thread");
+        Arc::new(InputGlue { tx: Mutex::new(tx), shared, wake, window: OnceLock::new(), chans: Mutex::new(HashMap::new()), focus: Mutex::new(None), display, log, insets: OnceLock::new() })
     }
 
     pub fn set_window_service(&self, w: WindowService) {
         let _ = self.window.set(w);
+    }
+
+    /// `IInputManager.requestPointerCapture(inputChannelToken, mode)`: `token` is the app's input channel token as `register_input_channel`
+    /// saw it. Ignored unless the window has the input focus (the dispatcher's rule).
+    pub fn request_pointer_capture(&self, token: &SpIBinder, mode: i32) {
+        let Some(mode) = PointerCaptureMode::from_i32(mode) else { return };
+        self.send(Cmd::Capture { token: Token(rbsvc_window::binder_id::binder_id(token)), mode });
+    }
+
+    /// The desktop took the keyboard focus away from the window that has the capture: cancel it and tell the window.
+    pub fn release_pointer_capture(&self) {
+        self.send(Cmd::ReleaseCapture);
+    }
+
+    /// The task that has the pointer capture now (the dispatcher accepted the request and the input source applied it).
+    pub fn captured_task(&self) -> Option<i32> {
+        Some(self.shared.captured.load(std::sync::atomic::Ordering::SeqCst)).filter(|t| *t >= 0)
+    }
+
+    /// Called on the dispatcher's thread for every change of the capture: return quickly, never call back into [`InputGlue`] synchronously.
+    pub fn observe_pointer_capture(&self, f: CaptureObserver) {
+        self.shared.observers.lock().unwrap().push(f);
     }
 
     fn send(&self, c: Cmd) {
@@ -98,6 +168,7 @@ impl InputGlue {
         let Some(w) = self.window.get() else { return };
         let chans = self.chans.lock().unwrap().clone();
         let focus = *self.focus.lock().unwrap();
+        let mut tasks = HashMap::new();
         let (list, focus_tok) = w.read_wm(|wm| {
             let mut list = vec![];
             let mut focus_tok = None;
@@ -112,6 +183,9 @@ impl InputGlue {
                 wi.owner_uid = ch.uid;
                 wi.owner_pid = ch.pid;
                 wi.layout_params_type = info.window_type;
+                if let Some(t) = info.task {
+                    tasks.insert(ch.token.0, t.0);
+                }
                 if Some(id) == focus {
                     focus_tok = Some((ch.token, ch.name.clone()));
                 }
@@ -119,6 +193,7 @@ impl InputGlue {
             }
             (list, focus_tok)
         });
+        *self.shared.tasks.lock().unwrap() = tasks;
         if self.log {
             eprintln!("rbserver: input: window list {:?} focus {:?}", list.iter().map(|w| (&w.name[..w.name.len().min(40)], w.frame)).collect::<Vec<_>>(), focus_tok.as_ref().map(|f| f.0));
         }
@@ -160,6 +235,11 @@ impl rbshell::input::InputSink for InputGlue {
     }
     fn key(&self, a: NotifyKeyArgs) {
         self.notify_key(a)
+    }
+    fn rotation(&self, degrees: i32) {
+        if let Some(i) = self.insets.get() {
+            i.set_rotation(degrees.rem_euclid(360) / 90);
+        }
     }
 }
 
@@ -204,7 +284,9 @@ impl InputHost for InputGlue {
     }
 }
 
-fn input_thread(rx: Receiver<Cmd>, wake: std::os::fd::OwnedFd, display: (i32, i32), log: bool) {
+fn input_thread(rx: Receiver<Cmd>, wake: std::os::fd::OwnedFd, display: (i32, i32), log: bool, shared: Arc<Shared>) {
+    // the window that has the pointer capture (token, task)
+    let mut capture: Option<(Token, i32)> = None;
     let mut d: Dispatcher<rbinput::conn::SocketConnection> = Dispatcher::new(Default::default());
     d.set_display_info(DisplayInfo::new(0, display.0, display.1));
     // (token, the server end's descriptor to poll for the app's `finished` replies)
@@ -228,9 +310,19 @@ fn input_thread(rx: Receiver<Cmd>, wake: std::os::fd::OwnedFd, display: (i32, i3
                         Err(e) => eprintln!("rbserver: input: cannot use channel '{name}': {e:?}"),
                     }
                 }
+                Cmd::Capture { token, mode } => {
+                    if log {
+                        eprintln!("rbserver: input: requestPointerCapture token {:#x} mode {mode:?} (focused window has capture: {:?})", token.0, d.window_with_pointer_capture());
+                    }
+                    d.request_pointer_capture(now, token, mode);
+                }
+                Cmd::ReleaseCapture => d.force_release_pointer_capture(now),
                 Cmd::Remove(t) => {
                     let _ = d.remove_input_channel(t);
                     tokens.retain(|x| x.0 != t);
+                    if capture.is_some_and(|c| c.0 == t) {
+                        d.force_release_pointer_capture(now);
+                    }
                 }
                 Cmd::Windows { display, windows, focus } => {
                     if let Err(e) = d.set_input_windows(now, display, windows) {
@@ -259,11 +351,42 @@ fn input_thread(rx: Receiver<Cmd>, wake: std::os::fd::OwnedFd, display: (i32, i3
             d.poll_connection(now, t);
         }
         d.tick(now);
-        for e in d.take_effects() {
-            if log {
-                let s = format!("{e:?}");
-                eprintln!("rbserver: input: effect {}", &s[..s.len().min(220)]);
+        // an acknowledged pointer capture queues the window's `Capture` message: dispatch it now, not at the next wake-up
+        loop {
+            let effects = d.take_effects();
+            if effects.is_empty() {
+                break;
             }
+            let mut acked = false;
+            for e in effects {
+                if log {
+                    let s = format!("{e:?}");
+                    eprintln!("rbserver: input: effect {}", &s[..s.len().min(220)]);
+                }
+                // a touch / key reached the window: Android's PowerManager hears about it (rate limited by the dispatcher to one per 100 ms and type)
+                if let Effect::PokeUserActivity { event_type, .. } = &e {
+                    if let Some(m) = crate::miscface::misc_system() {
+                        m.user_activity_from_input(*event_type);
+                    }
+                }
+                if let Effect::SetPointerCapture { request } = e {
+                    // the input source applies the request (observers), then acknowledges it: the dispatcher tells the window
+                    let change = capture_effect(&mut capture, request, |t| shared.tasks.lock().unwrap().get(&t.0).copied());
+                    if let Some(c) = change {
+                        shared.captured.store(c.task.unwrap_or(-1), std::sync::atomic::Ordering::SeqCst);
+                        let obs: Vec<CaptureObserver> = shared.observers.lock().unwrap().clone();
+                        for o in obs {
+                            o(c);
+                        }
+                    }
+                    d.notify_pointer_capture_changed(now_ns(), request);
+                    acked = true;
+                }
+            }
+            if !acked {
+                break;
+            }
+            d.tick(now_ns());
         }
         // sleep until a command arrives, an app answers on its channel, or the dispatcher's next timer (ANR, key repeat) is due: no polling
         // (the 2 ms `recv_timeout` loop woke up 480 times a second while nothing happened)
@@ -345,6 +468,47 @@ fn keycode_of(c: char) -> Option<i32> {
 
 pub fn input_shell_binder(input: Arc<InputGlue>) -> SpIBinder {
     SpIBinder::new_local(InputShell { input })
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+    use rbinput::dispatcher::PointerCaptureRequest as R;
+
+    fn req(window: Option<u64>, mode: PointerCaptureMode, seq: u32) -> R {
+        R { window: window.map(Token), mode, seq }
+    }
+    fn task_of(t: Token) -> Option<i32> {
+        match t.0 {
+            10 => Some(5),
+            11 => Some(6),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_request_becomes_a_change_for_the_windows_task_and_release_ends_it() {
+        let mut cur = None;
+        let c = capture_effect(&mut cur, req(Some(10), PointerCaptureMode::Relative, 1), task_of).unwrap();
+        assert_eq!((c.task, c.mode), (Some(5), PointerCaptureMode::Relative));
+        // the same request again changes nothing for the observers
+        assert_eq!(capture_effect(&mut cur, req(Some(10), PointerCaptureMode::Relative, 2), task_of), None);
+        // another window takes it (focus moved and the app asked): the new task
+        let c = capture_effect(&mut cur, req(Some(11), PointerCaptureMode::Absolute, 3), task_of).unwrap();
+        assert_eq!((c.task, c.mode), (Some(6), PointerCaptureMode::Absolute));
+        let c = capture_effect(&mut cur, req(None, PointerCaptureMode::Uncaptured, 4), task_of).unwrap();
+        assert_eq!((c.task, c.mode), (None, PointerCaptureMode::Uncaptured));
+        assert_eq!(capture_effect(&mut cur, req(None, PointerCaptureMode::Uncaptured, 5), task_of), None, "release of nothing");
+    }
+
+    #[test]
+    fn a_window_that_is_no_task_still_has_the_capture_without_a_desktop_lock() {
+        let mut cur = None;
+        let c = capture_effect(&mut cur, req(Some(99), PointerCaptureMode::Relative, 1), task_of).unwrap();
+        assert_eq!(c.task, None, "no task: no desktop window to lock");
+        assert!(cur.is_some(), "but the app holds the capture");
+        assert!(capture_effect(&mut cur, req(None, PointerCaptureMode::Uncaptured, 2), task_of).is_some());
+    }
 }
 
 #[cfg(test)]

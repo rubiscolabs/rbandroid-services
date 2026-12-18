@@ -121,4 +121,6 @@ pub enum KnownPackage {
     AppPredictor,
     Companion,
     Recents,
+    /// The file picker (`DocumentsUI`): holds `MANAGE_DOCUMENTS` (`signature|role`) although the image signs it with its own key.
+    Documenter,
 }

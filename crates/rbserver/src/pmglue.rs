@@ -24,6 +24,12 @@ const SYS_FLAGS: i64 = MATCH_DISABLED_COMPONENTS | MATCH_DIRECT_BOOT_AWARE | MAT
 /// (15 of them) matched `MAIN + LAUNCHER` and the start opened the chooser instead of the app. Applications keep [`SYS_FLAGS`].
 const COMP_FLAGS: i64 = MATCH_DIRECT_BOOT_AWARE | MATCH_DIRECT_BOOT_UNAWARE | GET_META_DATA | GET_SHARED_LIBRARY_FILES;
 
+/// Flags of the providers the system hands to apps (`getContentProvider` holders, `bindApplication`'s provider list, `publishContentProviders`): the
+/// real `STOCK_PM_FLAGS | GET_URI_PERMISSION_PATTERNS` has NO `GET_META_DATA`. With it every `ProviderInfo` carried a copy of the application's whole
+/// meta-data bundle: 13 providers x 384 entries of microG's GmsCore made a 1.5 MB `publishContentProviders` (TransactionTooLargeException, the app died
+/// at start). An app that wants a provider's meta-data asks for it (androidx `FileProvider` does).
+const PROVIDER_FLAGS: i64 = COMP_FLAGS & !GET_META_DATA;
+
 /// `PackageParser` always gives an app a native library directory (`<code dir>/lib/<isa>`) even when it has no native
 /// code; the core leaves it unset (the app then dies in `DexPathList.addNativePath(null)`, docs/SYSTEM.md F5).
 pub fn fix_app(a: &mut ApplicationInfo) {
@@ -46,11 +52,13 @@ pub fn fix_app(a: &mut ApplicationInfo) {
 
 pub struct Pkgs {
     pub pm: Arc<Shared>,
+    /// `(apk, class) -> occludes nothing`: the theme of an activity is resolved once ([`rbsvc_task::PackageResolver::is_translucent`])
+    translucent: std::sync::Mutex<std::collections::HashMap<(String, String), bool>>,
 }
 
 impl Pkgs {
     pub fn new(pm: Arc<Shared>) -> Arc<Pkgs> {
-        Arc::new(Pkgs { pm })
+        Arc::new(Pkgs { pm, translucent: Default::default() })
     }
 
     /// `(package, base APK path)` of every installed application of user 0 (the shell bridge's app grid).
@@ -74,6 +82,14 @@ impl Pkgs {
 }
 
 impl rbsvc_am::PackageQuery for Pkgs {
+    fn add_isolated_uid(&self, isolated_uid: i32, owner_uid: i32) {
+        self.pm.with_pm(|pm| pm.add_isolated_uid(isolated_uid, owner_uid));
+    }
+
+    fn remove_isolated_uid(&self, isolated_uid: i32) {
+        self.pm.with_pm(|pm| pm.remove_isolated_uid(isolated_uid));
+    }
+
     fn resolve_service(&self, intent: &Intent, resolved_type: Option<&str>, user: i32) -> Option<ServiceInfo> {
         let i = convert::intent_from_wire(intent);
         let rt = convert::resolved_type(intent, resolved_type);
@@ -82,12 +98,12 @@ impl rbsvc_am::PackageQuery for Pkgs {
     }
 
     fn resolve_provider(&self, authority: &str, user: i32) -> Option<ProviderInfo> {
-        self.pm.with_pm(|pm| pm.resolve_content_provider(Caller::system(), authority, COMP_FLAGS, user)).map(|p| { let mut w = convert::provider_info(&p); fix_app(&mut w.component.application_info); w })
+        self.pm.with_pm(|pm| pm.resolve_content_provider(Caller::system(), authority, PROVIDER_FLAGS, user)).map(|p| { let mut w = convert::provider_info(&p); fix_app(&mut w.component.application_info); w })
     }
 
     fn providers_for_process(&self, process_name: &str, uid: i32) -> Vec<ProviderInfo> {
         self.pm
-            .with_pm(|pm| pm.query_content_providers(Caller::system(), Some(process_name), uid, COMP_FLAGS, None))
+            .with_pm(|pm| pm.query_content_providers(Caller::system(), Some(process_name), uid, PROVIDER_FLAGS, None))
             .iter()
             // the platform package's providers (`com.android.server.*`) live in services.jar, i.e. in system_server itself,
             // which we are not: no app process can host them (docs/SYSTEM.md F7)
@@ -187,5 +203,44 @@ impl rbsvc_task::PackageResolver for Pkgs {
 
     fn packages_for_uid(&self, uid: rbtask::Uid) -> Option<Vec<String>> {
         self.pm.with_pm(|pm| pm.get_packages_for_uid(Caller::system(), uid as i32))
+    }
+
+    /// `ActivityRecord.occludesParent() == false`: the activity's theme says `windowIsTranslucent`, or `windowIsFloating` (a dialog), or
+    /// `windowNoDisplay` (no window at all). The activity below such an activity stays visible and shown (paused, not stopped): the
+    /// permission controller's role dialog, every `Theme.*.Dialog` activity, `Theme.Translucent` trampolines. Without this every activity
+    /// was opaque, and the app under a dialog was hidden (a see-through window with the dialog floating over the desktop).
+    fn is_translucent(&self, info: &ActivityInfo) -> bool {
+        let (Some(apk), Some(class)) = (info.component.application_info.source_dir.clone(), info.component.item.name.clone()) else { return false };
+        let key = (apk.clone(), class.clone());
+        if let Some(v) = self.translucent.lock().unwrap().get(&key) {
+            return *v;
+        }
+        // the theme needs the app's resource table and the framework's: parsed outside any lock of the package manager
+        let r = match rbshell::splash::resolve(std::path::Path::new(&apk), &class, false, "en-US") {
+            Some(rbshell::splash::Resolution::Skip(s)) => matches!(s, rbshell::splash::Skip::Translucent | rbshell::splash::Skip::Floating | rbshell::splash::Skip::NoDisplay),
+            _ => false,
+        };
+        self.translucent.lock().unwrap().insert(key, r);
+        r
+    }
+}
+
+#[cfg(test)]
+mod translucency_tests {
+    //! The activities that must not hide the one below them (`ActivityRecord.occludesParent() == false`), resolved from the REAL image's themes.
+    use rbshell::splash::{resolve_in, Resolution, Skip};
+
+    fn ws(p: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(p)
+    }
+
+    #[test]
+    fn the_role_request_dialog_does_not_occlude_the_app_below() {
+        let (Ok(fw), Ok(pc)) = (rbapk::Apk::open(ws("android/rootfs/system/framework/framework-res.apk")), rbapk::Apk::open(ws("android/rootfs/apex/com.android.permission/priv-app/GooglePermissionController@361153320/GooglePermissionController.apk"))) else {
+            eprintln!("skipped: android/rootfs is not extracted");
+            return;
+        };
+        let r = resolve_in(&pc, Some(&fw), "com.android.permissioncontroller.role.ui.RequestRoleActivity", false, "en-US").expect("resolved");
+        assert!(matches!(r, Resolution::Skip(Skip::Translucent | Skip::Floating)), "{r:?}");
     }
 }

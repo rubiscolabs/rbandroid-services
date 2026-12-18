@@ -1,0 +1,18 @@
+[package]
+name = "rbfiles"
+description = "The host files bridge: a daemon that lets the com.rubisco.files DocumentsProvider (Android) open and save files in selected host directories."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "rbfiles"
+path = "src/lib.rs"
+
+[dependencies]
+libc.workspace = true
+
+[[bin]]
+name = "rbfiles"
+path = "src/main.rs"

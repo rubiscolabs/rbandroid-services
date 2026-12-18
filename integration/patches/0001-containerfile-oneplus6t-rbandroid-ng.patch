@@ -1,0 +1,19 @@
+--- a/rbimage/Containerfile.oneplus6t	2026-12-15 19:54:42.831804562 -0500
++++ b/rbimage/Containerfile.oneplus6t	2026-12-15 19:54:42.873017793 -0500
+@@ -347,6 +347,16 @@
+     && update-mime-database /usr/share/mime \
+     && update-desktop-database /usr/share/applications
+ 
++# --- Android apps, our own stack (rbandroid-ng: rbandroid-services, docs/INTEGRATION.md) ----------------
++# Next to Waydroid until the switch: /usr/lib/rbandroid-ng (static aarch64 programs, bionic shims, Mesa turnip, the allowlisted Android tree),
++# /usr/bin/rbandroid-ng, the user unit + D-Bus activation entry (nothing runs at login), real thread priorities for the user, and the SELinux
++# rule for a binder context manager. Built by rbandroid-ng/build.sh (build-oneplus6t.sh and publish.sh run it). passt = pasta, the sandbox's network.
++COPY rbandroid-ng/out/rootfs/ /
++RUN dnf -y install --setopt=install_weak_deps=False passt zstd \
++    && dnf clean all \
++    && (semodule -i /usr/share/selinux/packages/rbandroid/rbandroid-ng.cil \
++        || echo "warning: rbandroid-ng SELinux module not installed at build")
++
+ COPY rbcomposite/build/rbcomposite/arm64/release/bundle /opt/rubisco/bundle
+ COPY rbimage/rubisco-de.service /etc/systemd/system/rubisco-de.service
+ COPY rbimage/oneplus6t/rubisco-de-oneplus6t.conf /etc/systemd/system/rubisco-de.service.d/10-oneplus6t.conf

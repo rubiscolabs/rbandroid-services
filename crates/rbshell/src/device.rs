@@ -177,12 +177,13 @@ impl Timedate {
 pub struct SystemDevice {
     pub logind: Arc<Logind>,
     pub timedate: Arc<Timedate>,
+    sys: Arc<SystemBus>,
 }
 
 impl SystemDevice {
     pub fn new(cfg: DeviceConfig) -> SystemDevice {
         let sys = Arc::new(SystemBus::new(cfg));
-        SystemDevice { logind: Arc::new(Logind::new(sys.clone())), timedate: Arc::new(Timedate::new(sys)) }
+        SystemDevice { logind: Arc::new(Logind::new(sys.clone())), timedate: Arc::new(Timedate::new(sys.clone())), sys }
     }
 
     /// `PowerManager.reboot(reason)` / `rebootSafeMode` as a logind reboot, in the background; the answer is logged.
@@ -198,5 +199,65 @@ impl SystemDevice {
 
     pub fn shutdown(&self) {
         PowerActions::power_off(&*self.logind);
+    }
+}
+
+/// `org.freedesktop.resolve1.Manager`: the per-link DNS of the host, for a VPN whose scope is the whole system
+/// (`rbvpn::plan::dns`). `SetLinkDNS` + `SetLinkDomains` + `SetLinkDefaultRoute` make the tunnel's link the resolver of every name;
+/// `RevertLink` takes it all back. Polkit: the image's rule lets an active local session of a `wheel` user do
+/// `org.freedesktop.resolve1.set-dns-servers` / `set-domains` / `revert` without a password; `interactive` is never offered.
+pub struct Resolved {
+    sys: Arc<SystemBus>,
+}
+
+impl Resolved {
+    pub fn new(sys: Arc<SystemBus>) -> Resolved {
+        Resolved { sys }
+    }
+
+    fn addr_value(a: &std::net::IpAddr) -> Value {
+        // (i family, ay address)
+        match a {
+            std::net::IpAddr::V4(v) => Value::Struct(vec![Value::i(2), Value::bytes(&v.octets())]),
+            std::net::IpAddr::V6(v) => Value::Struct(vec![Value::i(10), Value::bytes(&v.octets())]),
+        }
+    }
+
+    /// The three calls, in the order that never leaves the link half configured: DNS servers, domains, default route.
+    pub fn calls(ifindex: i32, servers: &[std::net::IpAddr], domains: &[String], default_route: bool) -> Vec<(&'static str, Vec<Value>)> {
+        use crate::dbus::Type;
+        let addrs = Value::Array(Type::Struct(vec![Type::I32, Type::Array(Box::new(Type::Byte))]), servers.iter().map(Self::addr_value).collect());
+        // (s domain, b routing_only): a leading `~` means routing-only (`~.` = everything)
+        let doms = Value::Array(
+            Type::Struct(vec![Type::Str, Type::Bool]),
+            domains.iter().map(|d| match d.strip_prefix('~') {
+                Some(rest) => Value::Struct(vec![Value::s(if rest.is_empty() { "." } else { rest }), Value::b(true)]),
+                None => Value::Struct(vec![Value::s(d.clone()), Value::b(false)]),
+            }).collect(),
+        );
+        vec![
+            ("SetLinkDNS", vec![Value::i(ifindex), addrs]),
+            ("SetLinkDomains", vec![Value::i(ifindex), doms]),
+            ("SetLinkDefaultRoute", vec![Value::i(ifindex), Value::b(default_route)]),
+        ]
+    }
+}
+
+impl rbshell_api::vpn::HostDns for Resolved {
+    fn set_link_dns(&self, ifindex: i32, servers: &[std::net::IpAddr], domains: &[String], default_route: bool) -> Result<(), String> {
+        for (member, body) in Self::calls(ifindex, servers, domains, default_route) {
+            self.sys.call(RESOLVE1_NAME, RESOLVE1_PATH, RESOLVE1_IFACE, member, body)?;
+        }
+        Ok(())
+    }
+    fn revert_link(&self, ifindex: i32) -> Result<(), String> {
+        self.sys.call(RESOLVE1_NAME, RESOLVE1_PATH, RESOLVE1_IFACE, "RevertLink", vec![Value::i(ifindex)]).map(|_| ())
+    }
+}
+
+impl SystemDevice {
+    /// The host's resolver, on the same system bus connection.
+    pub fn resolved(&self) -> Arc<Resolved> {
+        Arc::new(Resolved::new(self.sys.clone()))
     }
 }

@@ -284,8 +284,10 @@ impl Remotable for ServiceManager {
             tx::REGISTER_FOR_NOTIFICATIONS => {
                 let name = try_read!(data.read_str16());
                 let cb = try_read!(data.read_strong_binder());
-                if app_id(uid) >= AID_APP {
-                    return exception(reply, Status::security("App UIDs cannot register for notifications."));
+                // the real servicemanager lets apps register (libaudioclient's ServiceSingleton does, from every AudioTrack process; refusing it stalls
+                // the app's audio thread for 50+ s); only isolated apps are refused
+                if is_isolated(uid) {
+                    return exception(reply, Status::security("Isolated apps cannot register for notifications."));
                 }
                 if !is_valid_service_name(&name) {
                     return exception(reply, Status::illegal_argument("Invalid service name."));

@@ -441,6 +441,20 @@ fn feature_queries() {
     assert_eq!(all[0].name.as_deref(), Some("android.hardware.camera"));
 }
 
+/// Google Play services sorts the features into a `TreeSet` with `name == null ? (other == null ? 0 : -1) : name.compareTo(other.name)`: the nameless
+/// GL ES entry must come LAST (as `PackageManagerService` appends it), else the first named feature inserted after it throws `NullPointerException: rhs == null`.
+#[test]
+fn the_nameless_gl_es_feature_is_last() {
+    let e = env();
+    e.host.set_features_with_gl_entry_first(&[("android.software.webview", 1), ("android.hardware.camera", 0)], 0x30002);
+    let all = e.pm.get_system_available_features();
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0].name.as_deref(), Some("android.hardware.camera"));
+    assert_eq!(all[1].name.as_deref(), Some("android.software.webview"));
+    assert_eq!(all[2].name, None);
+    assert_eq!(all[2].gl_es_version, 0x30002);
+}
+
 #[test]
 fn uid_and_name_queries() {
     let mut e = TestEnv::new();

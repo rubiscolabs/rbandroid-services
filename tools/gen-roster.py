@@ -81,6 +81,9 @@ extra = {"window": "android.view.IWindowManager", "package": "android.content.pm
          "search": "android.app.ISearchManager",
          "textservices": "com.android.internal.textservice.ITextServicesManager",
          "launcherapps": "android.content.pm.ILauncherApps",
+         # `MediaRouter.Static` takes its binder by name (`ServiceManager.getService`), which the scan can't see: without it
+         # `MediaRouter.<init>` NPEs (VLC's video player, Google Photos)
+         "media_router": "android.media.IMediaRouterService",
          # the scan took the neighbouring Stub.asInterface of SystemServiceRegistry (stage 7)
          "performance_hint": "android.os.IHintManager", "powerstats": "android.os.IPowerStatsService"}
 for n, d in extra.items():

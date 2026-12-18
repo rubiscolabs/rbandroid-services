@@ -205,7 +205,8 @@ pub struct StatusIntent {
 pub enum ConfirmationKind {
     /// `pre_approval`: the user is asked BEFORE the app is downloaded (`Session.requestUserPreapproval`); the answer still goes through
     /// `set_permissions_result` and later lets the commit install without a second dialog.
-    Install { package_name: Option<String>, app_label: Option<String>, is_update: bool, requester_package: String, requester_uid: i32, pre_approval: bool },
+    Install { package_name: Option<String>, app_label: Option<String>, is_update: bool, requester_package: String, requester_uid: i32, pre_approval: bool, apk_path: Option<String> },
+    // (`apk_path`: the staged base APK of the session, when there is one: the shell reads the app's own label and icon from it when the installer gave none)
     Uninstall { package_name: String, requester_package: String, all_users: bool },
 }
 
@@ -347,6 +348,10 @@ pub struct Config {
     pub builtin_libraries: Vec<(String, String)>,
     /// `on-bootclasspath-before/since` of the built-in libraries (`PackageBackwardCompatibility`'s apex updater).
     pub builtin_library_bcp: Vec<crate::libcompat::BcpLibrary>,
+    /// Rubisco: system packages of the image that are not run (docs/GOOGLE.md, `rbserver --google`).
+    pub system_policy: crate::policy::SystemPackagePolicy,
+    /// Rubisco: restricted signature spoofing for exactly the allowlisted packages (docs/GOOGLE.md section 3).
+    pub signature_spoof: Vec<crate::policy::SpoofRule>,
 }
 
 impl Default for Config {
@@ -371,6 +376,8 @@ impl Default for Config {
             fingerprint: "rubisco/test".into(),
             builtin_libraries: vec![],
             builtin_library_bcp: vec![],
+            system_policy: Default::default(),
+            signature_spoof: vec![],
         }
     }
 }

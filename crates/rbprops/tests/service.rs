@@ -432,3 +432,12 @@ fn rootfs_symlinks_are_resolved_inside_the_root() {
     std::os::unix::fs::symlink("/loop1", root.join("loop2")).unwrap();
     assert!(rbprops::load::resolve_in_root(&root, "/loop1/x").is_none());
 }
+
+#[test]
+fn platform_apps_may_set_the_debug_tracing_markers() {
+    // SystemUI's WM Shell sets debug.tracing.desktop_mode_visible_tasks on start and crashes when the set is refused
+    let p = Policy::default_policy();
+    assert!(p.allows(10035, "debug.tracing.desktop_mode_visible_tasks"));
+    assert!(!p.allows(10035, "debug.foo"));
+    assert!(!p.allows(10035, "ro.x"));
+}

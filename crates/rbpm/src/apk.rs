@@ -193,6 +193,7 @@ fn convert_component(c: &mf::Component, app_process: &str, extra_flags: u32, apk
     o.logo = res_id(&c.logo);
     o.banner = res_id(&c.banner);
     o.description_res = res_id(&c.description);
+    o.attribution_tags = mf::HasAttributes::attr_str(c, "attributionTags").map(String::from);
     o.intent_filters = c.intent_filters.iter().map(convert_filter).collect();
     o.meta_data = c.meta_data.iter().filter_map(|m| convert_meta(m, apk, cfg)).collect();
     o
@@ -525,7 +526,14 @@ fn lite_of(m: &ApkManifest, signing: SigningDetails, path: &str, size: u64) -> A
         debuggable: m.application.debuggable,
         size,
         class_loader_name: m.application.class_loader.clone(),
+        split_types: csv(m.split_types.as_deref()),
+        required_split_types: csv(m.required_split_types.as_deref()),
+        has_code: m.application.has_code,
     }
+}
+
+fn csv(v: Option<&str>) -> Vec<String> {
+    v.map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()).unwrap_or_default()
 }
 
 fn open(path: &str) -> Result<(Apk, ApkManifest, u64), ParseError> {
@@ -563,6 +571,7 @@ impl PackageSource for RbapkSource {
         let cfg = ResConfig::phone(480, 36);
         let mut base: Option<(ParsedPackage, ApkLite)> = None;
         let mut splits: Vec<ApkLite> = vec![];
+        let mut split_libs: Vec<NativeLibEntry> = vec![];
         for f in &files {
             let (apk, m, size) = open(f)?;
             let signing = signing_of(&apk, flags.skip_verify)?;
@@ -578,12 +587,17 @@ impl PackageSource for RbapkSource {
                 }
                 base = Some((pkg, lite));
             } else {
+                // `NativeLibraryHelper` looks at every code path: an ABI config split (`config.x86_64`) carries the libraries of the package
+                if let Ok(libs) = apk.native_libs() {
+                    split_libs.extend(libs.libs.iter().map(|l| NativeLibEntry { abi: l.abi.clone(), name: l.name.clone(), size: l.size, stored: l.stored }));
+                }
                 splits.push(lite);
             }
         }
         let Some((mut pkg, base_lite)) = base else {
             return Err(ParseError::new(INSTALL_PARSE_FAILED_BAD_MANIFEST, &format!("Missing base APK in {path}")));
         };
+        pkg.native_libs.extend(split_libs);
         splits.sort_by(|a, b| a.split_name.cmp(&b.split_name));
         pkg.total_size = base_lite.size + splits.iter().map(|s| s.size).sum::<u64>();
         pkg.apks = std::iter::once(base_lite).chain(splits).collect();

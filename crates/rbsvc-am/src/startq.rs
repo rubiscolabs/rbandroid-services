@@ -178,6 +178,7 @@ mod tests {
             app_data_dir: String::new(),
             invoke_with: None,
             package_name: format!("pkg{n}"),
+            owner_uid: 10000,
             zygote_policy_flags: 0,
             is_top_app: false,
             disabled_compat_changes: vec![],

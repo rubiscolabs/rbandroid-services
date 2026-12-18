@@ -115,6 +115,8 @@ pub struct ComponentInfoBase {
     pub banner: i32,
     pub description_res: i32,
     pub permission: Option<String>,
+    /// `ComponentInfo.attributionTags`.
+    pub attribution_tags: Option<Vec<String>>,
     /// Present only with `GET_META_DATA` (and non-empty).
     pub meta_data: Option<Vec<MetaData>>,
 }
@@ -185,6 +187,17 @@ pub struct InstrumentationInfo {
     pub source_dir: String,
     pub data_dir: Option<String>,
     pub meta_data: Option<Vec<MetaData>>,
+    /// The rest of what `InstrumentationInfo.copyTo(ApplicationInfo)` copies back into the test app's ApplicationInfo in
+    /// `ActivityThread.handleBindApplication` (`PackageInfoUtils.generateInstrumentationInfo` takes them from the package's ApplicationInfo):
+    /// without them `LoadedApk.makePaths` NPE'd and no instrumentation could start (oracle workflow 4).
+    pub public_source_dir: String,
+    pub split_names: Vec<String>,
+    pub split_source_dirs: Vec<String>,
+    pub device_protected_data_dir: Option<String>,
+    pub credential_protected_data_dir: Option<String>,
+    pub primary_cpu_abi: Option<String>,
+    pub secondary_cpu_abi: Option<String>,
+    pub native_library_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

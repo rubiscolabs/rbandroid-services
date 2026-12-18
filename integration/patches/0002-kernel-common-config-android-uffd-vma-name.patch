@@ -1,0 +1,11 @@
+--- a/rbimage/kernel/config/common.config	2026-12-15 19:54:42.851804708 -0500
++++ b/rbimage/kernel/config/common.config	2026-12-15 19:54:42.874740687 -0500
+@@ -105,3 +105,8 @@
+ CONFIG_USB_CONFIGFS_F_UVC=y
+ CONFIG_MEDIA_SUPPORT=y
+ CONFIG_VIDEO_DEV=y
++
++# Our Android stack (rbandroid-ng): ART's userfaultfd garbage collector (Android 14+; without it ART falls back to the older CC collector) and
++# naming of anonymous mappings (bionic's PR_SET_VMA_ANON_NAME: Android's malloc/ART/linker name their regions; without it only the names are lost)
++CONFIG_USERFAULTFD=y
++CONFIG_ANON_VMA_NAME=y

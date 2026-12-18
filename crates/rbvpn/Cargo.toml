@@ -1,0 +1,17 @@
+[package]
+name = "rbvpn"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The Linux side of Android VPNs: route the whole Rubisco OS through the tunnel an Android VpnService app established (vpn_scope = system), kill switch, DNS, and the rootless SOCKS5/DNS gateway"
+
+[lib]
+name = "rbvpn"
+path = "src/lib.rs"
+
+[dependencies]
+rbnet = { path = "../rbnet" }
+rbsvc-net = { path = "../rbsvc-net" }
+rbshell-api = { path = "../rbshell-api" }
+libc.workspace = true

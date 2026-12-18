@@ -14,7 +14,7 @@ use crate::consts::*;
 use crate::error::WmError;
 use crate::geom::Point;
 use crate::ids::{CallbackId, DisplayId};
-use crate::insets::{DisplayCutout, RoundedCorners};
+use crate::insets::{DisplayCutout, RoundedCorners, ShapeInfo};
 
 /// `Display.Mode`.
 #[derive(Clone, Debug, PartialEq)]
@@ -37,8 +37,7 @@ pub struct HdrCapabilities {
     pub min_luminance: f32,
 }
 
-/// `android.view.DisplayInfo` (same field names, Rust types). `display_shape`,
-/// `thermalRefreshRateThrottling`, `frameRateCategoryRate`, `layoutLimitedRefreshRate` are not
+/// `android.view.DisplayInfo` (same field names, Rust types). `thermalRefreshRateThrottling`, `frameRateCategoryRate`, `layoutLimitedRefreshRate` are not
 /// modelled: the adapter writes their "absent" parcel form.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DisplayInfo {
@@ -91,6 +90,9 @@ pub struct DisplayInfo {
     pub brightness_default: f32,
     pub brightness_dim: f32,
     pub rounded_corners: RoundedCorners,
+    /// `DisplayInfo.displayShape` (`DisplayContent.calculateDisplayShapeForRotation`): the natural-orientation shape,
+    /// `rotation` set to the display's.
+    pub display_shape: ShapeInfo,
     pub user_disabled_hdr_types: Vec<i32>,
     pub install_orientation: i32,
     pub hdr_sdr_ratio: f32,
@@ -152,6 +154,9 @@ pub struct DisplaySpec {
     pub cutout: DisplayCutout,
     /// Corner radii TL, TR, BR, BL for the natural orientation.
     pub corner_radii: [i32; 4],
+    /// `config_mainDisplayShape` (an SVG path in natural display pixels); `None` = the default rectangle
+    /// (`DisplayShape.createDefaultDisplayShape`).
+    pub shape_spec: Option<String>,
     pub owner_uid: i32,
     pub owner_package: Option<String>,
     pub layer_stack: i32,
@@ -173,6 +178,7 @@ impl DisplaySpec {
             refresh_rate: 60.0,
             cutout: DisplayCutout::NO_CUTOUT,
             corner_radii: [0; 4],
+            shape_spec: None,
             owner_uid: 0,
             owner_package: None,
             layer_stack: 0,
@@ -311,6 +317,7 @@ fn build_info(id: DisplayId, spec: &DisplaySpec, rotation: i32, state: i32) -> D
         brightness_default: 0.5,
         brightness_dim: 0.05,
         rounded_corners: corners,
+        display_shape: ShapeInfo::for_display(spec.shape_spec.as_deref(), spec.width, spec.height, rotation),
         user_disabled_hdr_types: vec![],
         install_orientation: ROTATION_0,
         hdr_sdr_ratio: f32::NAN,
@@ -555,6 +562,20 @@ impl DisplayManager {
         Ok(())
     }
 
+    /// Cutout, corner radii and shape of the panel (natural orientation) in ONE refresh (what a
+    /// `ShellInsetsSpec` resolves to for the display's size).
+    pub fn set_panel_geometry(&mut self, id: DisplayId, cutout: DisplayCutout, radii: [i32; 4], shape: Option<String>) -> Result<(), WmError> {
+        let d = self.displays.get_mut(&id).ok_or_else(|| WmError::IllegalArgument(format!("unknown display {id}")))?;
+        if d.spec.cutout == cutout && d.spec.corner_radii == radii && d.spec.shape_spec == shape {
+            return Ok(());
+        }
+        d.spec.cutout = cutout;
+        d.spec.corner_radii = radii;
+        d.spec.shape_spec = shape;
+        self.refresh(id);
+        Ok(())
+    }
+
     pub fn set_corner_radii(&mut self, id: DisplayId, radii: [i32; 4]) -> Result<(), WmError> {
         let d = self.displays.get_mut(&id).ok_or_else(|| WmError::IllegalArgument(format!("unknown display {id}")))?;
         d.spec.corner_radii = radii;
@@ -614,6 +635,7 @@ impl DisplayManager {
             refresh_rate: 60.0,
             cutout: DisplayCutout::NO_CUTOUT,
             corner_radii: [0; 4],
+            shape_spec: None,
             owner_uid: c.owner_uid,
             owner_package: Some(c.owner_package.clone()),
             layer_stack: 0,

@@ -317,7 +317,11 @@ impl IWindowManager for WmImpl {
         Ok(())
     }
     fn set_in_touch_mode_on_all_displays(&self, in_touch: bool) -> R<()> {
-        self.require(PERM_MODIFY_TOUCH_MODE_STATE)?;
+        // WindowManagerService.setInTouchModeOnAllDisplays: no exception; the input side ignores a caller without MODIFY_TOUCH_MODE_STATE
+        // (held directly or by the instrumentation's source)
+        if !self.privileged(PERM_MODIFY_TOUCH_MODE_STATE) {
+            return Ok(());
+        }
         self.core.mutate(|wm| wm.set_in_touch_mode(in_touch));
         let ids = self.core.read(|wm| wm.get_display_ids(1000, true));
         for d in ids {

@@ -523,7 +523,11 @@ impl IWindowSession for SessionImpl {
         Ok(false)
     }
 
-    fn report_drop_result(&self, _window: &SpIBinder, _consumed: bool) -> rbbinder::Result<()> {
+    fn report_drop_result(&self, window: &SpIBinder, consumed: bool) -> rbbinder::Result<()> {
+        // a drop of a Linux drag (docs/core/desktop-bridges.md section 4): the app answers the `DROP` event here
+        if let Some(h) = crate::DROP_RESULT_HOOK.get() {
+            h(window, consumed);
+        }
         Ok(())
     }
 

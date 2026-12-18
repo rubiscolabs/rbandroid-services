@@ -928,6 +928,52 @@ fn destination_frame_scales_the_buffer() {
 }
 
 #[test]
+fn a_window_blast_layer_is_not_scaled_to_its_destination_frame_but_a_surface_view_is() {
+    // a window that was resized: the destination frame is the new size, the buffer is still the old one
+    for (name, scaled) in [("VRI[Main]#0(BLAST Consumer)0", false), ("SurfaceView[pkg/Main]#3(BLAST Consumer)3", true)] {
+        let mut cfg = Config::default();
+        cfg.unscaled_window_layers = true;
+        let mut e = Env::new();
+        e.core = Core::new(cfg, TOKEN_DISPLAY);
+        e.client = e.core.create_client(1234, 1000);
+        let l = e.bs_layer(name, None);
+        let mut t = e.tx(APPLY_A);
+        t.states.push(buf_state(l, buffer(100, 100, 50), 1, None));
+        let mut d = st(l, what::E_DESTINATION_FRAME_CHANGED);
+        d.destination_frame = Rect::new(0, 0, 300, 200);
+        t.states.push(rs(d, l));
+        e.send(t);
+        e.vsync();
+        let s = e.core.snapshot(l).unwrap();
+        if scaled {
+            assert_eq!(s.transform.apply(100.0, 50.0), (300.0, 200.0), "{name}");
+        } else {
+            // 1:1 at the top left, shown only inside the destination frame
+            assert_eq!(s.transform.apply(100.0, 50.0), (100.0, 50.0), "{name}");
+            assert_eq!(s.transform.apply(0.0, 0.0), (0.0, 0.0));
+        }
+    }
+    // the window got SMALLER: the big buffer is cropped to the frame
+    let mut cfg = Config::default();
+    cfg.unscaled_window_layers = true;
+    let mut e = Env::new();
+    e.core = Core::new(cfg, TOKEN_DISPLAY);
+    e.client = e.core.create_client(1234, 1000);
+    let l = e.bs_layer("VRI[Main]#0(BLAST Consumer)0", None);
+    let mut t = e.tx(APPLY_A);
+    t.states.push(buf_state(l, buffer(100, 400, 300), 1, None));
+    let mut d = st(l, what::E_DESTINATION_FRAME_CHANGED);
+    d.destination_frame = Rect::new(0, 0, 200, 100);
+    t.states.push(rs(d, l));
+    e.send(t);
+    e.vsync();
+    let s = e.core.snapshot(l).unwrap();
+    assert_eq!(s.transform.apply(400.0, 300.0), (400.0, 300.0));
+    let c = s.clip.expect("cropped to the frame");
+    assert_eq!((c.left, c.top, c.right, c.bottom), (0.0, 0.0, 200.0, 100.0));
+}
+
+#[test]
 fn flags_merge_uses_the_mask() {
     // layer_state_t::merge
     let mut a = LayerState::default();
@@ -1497,4 +1543,74 @@ fn the_host_can_tell_the_real_display() {
     let mut bad = DisplayConfig::phone();
     bad.modes[0].refresh_hz = 0.0;
     assert_eq!(e.core.set_display_config(bad, e.now), Err(Error::BadValue));
+}
+
+// ---- activity replacement: a window never goes empty (docs/core/rbsf.md "A window is never empty") ----------------------------
+
+const SYSTEM: BinderKey = 0; // the system's own queue (SfSurfaces pushes with no apply token)
+const TASK: i32 = 7;
+
+/// A window as the window manager makes it: container (`#win`) with the buffer layer the app draws into, both under the task container.
+fn window(e: &mut Env, task_container: LayerId, name: &str) -> (LayerId, LayerId) {
+    let mut md = LayerMetadata::default();
+    md.set_i32(METADATA_TASK_ID, TASK);
+    let c = e.core.create_layer(e.client, &format!("{name}#win"), create_flags::E_FX_SURFACE_CONTAINER, Some(task_container), true, md.clone(), PERM_ALL).unwrap().layer_id;
+    let b = e.core.create_layer(e.client, name, create_flags::E_FX_SURFACE_BUFFER_STATE, Some(c), true, md, PERM_ALL).unwrap().layer_id;
+    (c, b)
+}
+
+fn hide(l: LayerId, hidden: bool) -> ResolvedState {
+    let mut s = st(l, what::E_FLAGS_CHANGED);
+    s.flags = if hidden { layer_flags::E_LAYER_HIDDEN } else { 0 };
+    s.mask = layer_flags::E_LAYER_HIDDEN;
+    rs(s, l)
+}
+
+fn replacement_rig() -> (Env, LayerId, LayerId, LayerId, LayerId) {
+    let mut e = Env::new();
+    let mut md = LayerMetadata::default();
+    md.set_i32(METADATA_TASK_ID, TASK);
+    let task = e.core.create_layer(e.client, "Task=7", create_flags::E_FX_SURFACE_CONTAINER, None, false, md, PERM_ALL).unwrap().layer_id;
+    let (ca, ba) = window(&mut e, task, "A");
+    let (cb, bb) = window(&mut e, task, "B");
+    // the old activity is on screen
+    e.send_state(APPLY_A, buf_state(ba, buffer(100, 10, 10), 1, None));
+    e.vsync();
+    assert_eq!(e.core.task_coverage().get(&TASK), Some(&1), "the old window shows its buffer");
+    (e, ca, ba, cb, bb)
+}
+
+#[test]
+fn no_empty_frame_on_activity_replacement() {
+    // `finishDrawing` of the new window carries its first buffer (the acquire fence of a GPU frame may still be pending); the window manager
+    // then shows the new window and hides the old one, in that order, in the system's queue behind the buffer
+    let (mut e, ca, _ba, cb, bb) = replacement_rig();
+    let (f, w) = pipe_fence();
+    e.send_state(SYSTEM, buf_state(bb, buffer(200, 10, 10), 1, Some(f)));
+    e.send_state(SYSTEM, hide(cb, false));
+    e.send_state(SYSTEM, hide(ca, true));
+    for _ in 0..5 {
+        e.vsync();
+        assert_eq!(e.core.task_coverage().get(&TASK), Some(&1), "the old window stays until the new one has its buffer");
+    }
+    signal(&w);
+    e.vsync();
+    assert_eq!(e.core.task_coverage().get(&TASK), Some(&1), "the new window replaces it in the very commit that hides the old one");
+    assert!(!e.core.snapshot(ca).unwrap().visible);
+    assert!(e.core.snapshot(bb).unwrap().visible);
+}
+
+#[test]
+fn a_hide_in_another_queue_than_the_pending_buffer_leaves_the_task_empty() {
+    // what the first buffer in the APP's queue (its own apply token) did: the hide of the old window did not wait for it
+    let (mut e, ca, _ba, cb, bb) = replacement_rig();
+    let (f, w) = pipe_fence();
+    e.send_state(APPLY_B, buf_state(bb, buffer(200, 10, 10), 1, Some(f)));
+    e.send_state(SYSTEM, hide(cb, false));
+    e.send_state(SYSTEM, hide(ca, true));
+    e.vsync();
+    assert_eq!(e.core.task_coverage().get(&TASK), None, "the window is see-through until the buffer is there");
+    signal(&w);
+    e.vsync();
+    assert_eq!(e.core.task_coverage().get(&TASK), Some(&1));
 }

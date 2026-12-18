@@ -311,3 +311,53 @@ fn unknown_pid_death_is_ignored() {
     h.tm.app_crashed(12345);
     assert!(h.tm.check_invariants().is_ok());
 }
+
+fn starting(h: &H) -> Vec<(u64, bool, bool)> {
+    h.log
+        .iter()
+        .filter_map(|e| match e {
+            Effect::StartingWindow { token, new_task, process_running, .. } => Some((token.0, *new_task, *process_running)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `ActivityRecord.getStartingWindowType`: a splash screen for an activity that opens a task or whose process is not running; none for one that
+/// joins a task on screen in a running process (the window below stays until the new one drew), none for a translucent one.
+#[test]
+fn starting_windows_for_new_tasks_and_cold_processes_only() {
+    let mut h = H::new().manual();
+    let a = info("com.a", "A");
+    h.shell_launch(&a);
+    let ta = h.newest();
+    // cold start: a new task and no process yet; the request comes right after `ActivityAdded`
+    assert_eq!(starting(&h), vec![(ta.0, true, false)]);
+    let (added, req) = (h.log.iter().position(|e| matches!(e, Effect::ActivityAdded { token, .. } if *token == ta)).unwrap(), h.log.iter().position(|e| matches!(e, Effect::StartingWindow { .. })).unwrap());
+    assert_eq!(req, added + 1);
+    h.attach("com.a", a.uid);
+    h.pump();
+    assert_eq!(h.st(ta), ActivityState::Resumed);
+
+    // a second activity of the running process in the same task: nothing to cover
+    let b = info("com.a", "B");
+    h.launch_from(ta, &b, 0);
+    assert_eq!(starting(&h).len(), 1, "same task, running process: no starting window");
+
+    // the same process again, in a task of its own: a new task still gets one (nothing of it is on screen)
+    let c = info("com.a", "C");
+    h.launch_from(h.newest(), &c, rbtask::flags::NEW_TASK | rbtask::flags::MULTIPLE_TASK);
+    assert_eq!(starting(&h).len(), 2);
+    assert_eq!(*starting(&h).last().unwrap(), (h.newest().0, true, true));
+
+    // another app's activity in an existing task: its process is cold
+    let d = info("com.d", "D");
+    h.launch_from(h.newest(), &d, 0);
+    assert_eq!(starting(&h).len(), 3);
+    assert_eq!(*starting(&h).last().unwrap(), (h.newest().0, false, false));
+
+    // a translucent activity never gets one
+    let mut t = info("com.t", "T");
+    t.translucent = true;
+    h.launch_from(h.newest(), &t, 0);
+    assert_eq!(starting(&h).len(), 3);
+}

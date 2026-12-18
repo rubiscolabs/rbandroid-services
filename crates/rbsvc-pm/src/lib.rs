@@ -11,6 +11,8 @@
 //! Spec: `docs/svc/pm.md`, `docs/core/rbpm.md` section 6.
 
 pub mod bridge;
+pub mod bundle;
+pub mod checksums;
 pub mod cli;
 pub mod client;
 pub mod convert;
@@ -24,6 +26,7 @@ pub mod pm_binder;
 pub mod pm_handlers;
 pub mod sender;
 pub mod service;
+pub mod stubs;
 pub mod traits;
 
 pub use install::{Handles, install, install_with_process_state};

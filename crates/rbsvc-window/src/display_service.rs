@@ -230,18 +230,56 @@ pub(crate) fn new_display_manager_binder(core: Arc<Core>) -> SpIBinder {
     handler!(t::GET_DISPLAY_DECORATION_SUPPORT, tx_decoration_support);
     // Surface-backed virtual displays: the Surface/IGraphicBufferProducer parcel is not modelled,
     // so createVirtualDisplay stays `UnsupportedOperationException` (the generated default).
+    // The permission-gated methods: the caller needs the permission (`@EnforcePermission` in `DisplayManagerService`), and then asks about
+    // what this display stack has none of (no brightness history, no stored curve, no extended display): the answer of a device nobody has tuned.
+    // They used to be `deny(...)` for every caller, which threw a SecurityException at System UI (which holds the permissions) on every start:
+    // a crash loop of 324 restarts in one stage-8 run (`getDisplayTopology requires MANAGE_DISPLAYS`).
+    let gated = |perm: &'static str, body: fn(&mut Parcel)| -> crate::intercept::Handler {
+        let a = imp.clone();
+        Box::new(move |_d, reply, oneway| {
+            match a.require(perm) {
+                Err(e) => {
+                    if !oneway {
+                        e.write_header(reply);
+                    }
+                }
+                Ok(()) => {
+                    if !oneway {
+                        Status::write_ok(reply);
+                        body(reply);
+                    }
+                }
+            }
+            OK
+        })
+    };
+    fn nothing(_: &mut Parcel) {}
+    fn null_object(r: &mut Parcel) {
+        r.write_i32(0); // writeTypedObject(null)
+    }
+    fn empty_slice(r: &mut Parcel) {
+        r.write_i32(1); // ParceledListSlice: typed object, 0 items
+        r.write_i32(0);
+    }
     let i = i
         .on(t::SET_VIRTUAL_DISPLAY_SURFACE, ack())
-        .on(t::SET_HDR_CONVERSION_MODE, deny("setHdrConversionMode requires MODIFY_HDR_CONVERSION_MODE"))
-        .on(t::GET_BRIGHTNESS_EVENTS, deny("getBrightnessEvents requires BRIGHTNESS_SLIDER_USAGE"))
-        .on(t::GET_AMBIENT_BRIGHTNESS_STATS, deny("getAmbientBrightnessStats requires ACCESS_AMBIENT_LIGHT_STATS"))
-        .on(t::SET_BRIGHTNESS_CONFIGURATION_FOR_USER, deny("setBrightnessConfigurationForUser requires CONFIGURE_DISPLAY_BRIGHTNESS"))
-        .on(t::SET_BRIGHTNESS_CONFIGURATION_FOR_DISPLAY, deny("setBrightnessConfigurationForDisplay requires CONFIGURE_DISPLAY_BRIGHTNESS"))
-        .on(t::GET_BRIGHTNESS_CONFIGURATION_FOR_DISPLAY, deny("getBrightnessConfigurationForDisplay requires CONFIGURE_DISPLAY_BRIGHTNESS"))
-        .on(t::GET_BRIGHTNESS_CONFIGURATION_FOR_USER, deny("getBrightnessConfigurationForUser requires CONFIGURE_DISPLAY_BRIGHTNESS"))
-        .on(t::GET_DEFAULT_BRIGHTNESS_CONFIGURATION, deny("getDefaultBrightnessConfiguration requires CONFIGURE_DISPLAY_BRIGHTNESS"))
-        .on(t::GET_DISPLAY_TOPOLOGY, deny("getDisplayTopology requires MANAGE_DISPLAYS"))
-        .on(t::SET_DISPLAY_TOPOLOGY, deny("setDisplayTopology requires MANAGE_DISPLAYS"));
+        .on(t::SET_HDR_CONVERSION_MODE, gated("android.permission.MODIFY_HDR_CONVERSION_MODE", nothing))
+        .on(t::GET_BRIGHTNESS_EVENTS, gated("android.permission.BRIGHTNESS_SLIDER_USAGE", empty_slice))
+        .on(t::GET_AMBIENT_BRIGHTNESS_STATS, gated("android.permission.ACCESS_AMBIENT_LIGHT_STATS", empty_slice))
+        .on(t::SET_BRIGHTNESS_CONFIGURATION_FOR_USER, gated("android.permission.CONFIGURE_DISPLAY_BRIGHTNESS", nothing))
+        .on(t::SET_BRIGHTNESS_CONFIGURATION_FOR_DISPLAY, gated("android.permission.CONFIGURE_DISPLAY_BRIGHTNESS", nothing))
+        .on(t::GET_BRIGHTNESS_CONFIGURATION_FOR_DISPLAY, gated("android.permission.CONFIGURE_DISPLAY_BRIGHTNESS", null_object))
+        .on(t::GET_BRIGHTNESS_CONFIGURATION_FOR_USER, gated("android.permission.CONFIGURE_DISPLAY_BRIGHTNESS", null_object))
+        .on(t::GET_DEFAULT_BRIGHTNESS_CONFIGURATION, gated("android.permission.CONFIGURE_DISPLAY_BRIGHTNESS", null_object))
+        // `getDisplayTopology` has no permission check and answers null while no `DisplayTopologyCoordinator` exists (one display, no extended mode)
+        .on(t::GET_DISPLAY_TOPOLOGY, Box::new(|_d, reply, oneway| {
+            if !oneway {
+                Status::write_ok(reply);
+                reply.write_i32(0);
+            }
+            OK
+        }))
+        .on(t::SET_DISPLAY_TOPOLOGY, gated(PERM_MANAGE_DISPLAYS, nothing));
     SpIBinder::Local(Arc::new(i))
 }
 

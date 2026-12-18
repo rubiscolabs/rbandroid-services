@@ -12,6 +12,7 @@ pub mod parcel;
 pub mod parcel_edit;
 pub mod parcelable;
 pub mod proc;
+pub mod shellcmd;
 pub mod status;
 pub mod sys;
 

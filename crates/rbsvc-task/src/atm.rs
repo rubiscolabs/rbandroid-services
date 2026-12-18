@@ -66,6 +66,14 @@ pub trait IntentSenderResolver: Send + Sync {
     ) -> Option<(WireIntent, i32, String)>;
 }
 
+/// Receives what an app answers to `IApplicationThread.requestAssistContextExtras`
+/// (`IActivityTaskManager.reportAssistContextExtras(assistToken, extras, structure, content, referrer)`).
+pub trait AssistReportSink: Send + Sync {
+    /// `structure` is the parcel positioned after the typed marker of the `AssistStructure` (`None`: the app sent none); it holds
+    /// a binder: read what is needed before returning.
+    fn report(&self, assist_token: Option<SpIBinder>, structure: Option<&mut Parcel>);
+}
+
 /// The `IActivityTaskManager` binder.
 pub struct AtmBinder {
     svc: TaskService,
@@ -378,8 +386,22 @@ impl AtmBinder {
                 let r = Ok(svc.focused_root_task_info());
                 Ok(reply_with(r, reply, oneway, |p, v| rbbinder::parcelable::write_typed_object(p, v.as_ref())))
             }
-            tx::REPORT_ASSIST_CONTEXT_EXTRAS
-            | tx::REGISTER_REMOTE_ANIMATION_FOR_NEXT_ACTIVITY_START
+            tx::REPORT_ASSIST_CONTEXT_EXTRAS => {
+                // (IBinder assistToken, in Bundle extras, in AssistStructure structure, in AssistContent content, in Uri referrer)
+                let sink = svc.inner.assist_sink.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some(sink) = sink {
+                    let token = data.read_strong_binder().ok().flatten();
+                    let has_extras = data.read_i32().unwrap_or(0) != 0;
+                    let extras_ok = !has_extras || rbabi_intent::Bundle::read_nullable(data).is_ok();
+                    if extras_ok && data.read_i32().unwrap_or(0) != 0 {
+                        sink.report(token, Some(data));
+                    } else {
+                        sink.report(token, None);
+                    }
+                }
+                Ok(reply_with(Ok(()), reply, oneway, |_, _| {}))
+            }
+            tx::REGISTER_REMOTE_ANIMATION_FOR_NEXT_ACTIVITY_START
             | tx::REGISTER_REMOTE_ANIMATIONS_FOR_DISPLAY
             | tx::ON_SPLASH_SCREEN_VIEW_COPY_FINISHED
             | tx::REPORT_HANDOFF_ACTIVITY_DATA => {
@@ -387,7 +409,18 @@ impl AtmBinder {
                 Ok(reply_with(Ok(()), reply, oneway, |_, _| {}))
             }
             tx::ON_PICTURE_IN_PICTURE_UI_STATE_CHANGED => {
-                Ok(reply_with(Ok(()), reply, oneway, |_, _| {}))
+                // `ATMS.onPictureInPictureUiStateChanged` (SystemUI -> the pinned activity), `enforceTaskPermission`: only the system / shell
+                let state = { let mut a = Args(data); a.typed::<PictureInPictureUiState>()? };
+                let uid = rbbinder::calling_uid();
+                let r = if matches!(uid, 0 | 1000 | 2000) {
+                    if let Some(s) = state {
+                        self.svc.with_state(|st| st.core.0.on_pip_ui_state_changed(s.is_stashed, s.is_transitioning_to_pip));
+                    }
+                    Ok(())
+                } else {
+                    Err(Status::security(format!("Permission Denial: onPictureInPictureUiStateChanged() from uid={uid} requires android.permission.MANAGE_ACTIVITY_TASKS")))
+                };
+                Ok(reply_with(r, reply, oneway, |_, _| {}))
             }
             tx::GET_TASK_DESCRIPTION_ICON | tx::GET_TASK_SNAPSHOT | tx::TAKE_TASK_SNAPSHOT | tx::START_BACK_NAVIGATION => {
                 // nullable returns (Bitmap, TaskSnapshot, BackNavigationInfo): null = "none"
@@ -447,6 +480,48 @@ impl rbifaces::r#gen::android::window::i_task_snapshot_manager::ITaskSnapshotMan
 /// `registerTaskOrganizer` answers an empty `ParceledListSlice`.
 struct NeutralController {
     descriptor: &'static str,
+    /// Where the default display's configuration comes from (the `DisplayAreaInfo`s of `registerOrganizer`).
+    svc: Option<TaskService>,
+}
+
+/// The stable `WindowContainerToken` binder of the display area of `feature` on the default display.
+fn area_token(feature: i32) -> SpIBinder {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static TOKENS: OnceLock<Mutex<HashMap<i32, SpIBinder>>> = OnceLock::new();
+    let mut m = TOKENS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+    m.entry(feature).or_insert_with(|| SpIBinder::new_local(NeutralController { descriptor: "android.window.IWindowContainerToken", svc: None })).clone()
+}
+
+/// `android.window.DisplayAreaInfo` (token, configuration, displayId, featureId, rootDisplayAreaId).
+struct DisplayAreaInfo {
+    token: SpIBinder,
+    configuration: WireConfig,
+    display_id: i32,
+    feature_id: i32,
+    root_display_area_id: i32,
+}
+
+/// `android.window.DisplayAreaAppearedInfo`: typed info and typed leash. The leash is a `SurfaceControl` without a native object (nothing of
+/// the shell's is organized by us, so nothing is ever attached to it).
+struct DisplayAreaAppearedInfo {
+    info: DisplayAreaInfo,
+}
+
+impl rbbinder::Parcelable for DisplayAreaAppearedInfo {
+    fn write_to_parcel(&self, p: &mut Parcel) {
+        p.write_i32(1);
+        p.write_strong_binder(Some(&self.info.token));
+        rbbinder::Parcelable::write_to_parcel(&self.info.configuration, p);
+        p.write_i32(self.info.display_id);
+        p.write_i32(self.info.feature_id);
+        p.write_i32(self.info.root_display_area_id);
+        p.write_i32(1); // the leash: a non-null SurfaceControl ...
+        rbbinder::Parcelable::write_to_parcel(&rbabi_window::surface::SurfaceControl::empty(), p); // ... without a native object
+    }
+    fn read_from_parcel(_p: &mut Parcel) -> rbbinder::PResult<Self> {
+        Err(rbbinder::status::BAD_VALUE)
+    }
 }
 
 impl Remotable for NeutralController {
@@ -467,10 +542,27 @@ impl Remotable for NeutralController {
                     12 => "android.window.ITransitionMetricsReporter",
                     _ => "android.window.IWindowContainerToken",
                 };
-                reply.write_strong_binder(Some(&SpIBinder::new_local(NeutralController { descriptor: child })));
+                reply.write_strong_binder(Some(&SpIBinder::new_local(NeutralController { descriptor: child, svc: self.svc.clone() })));
             }
             // ITaskOrganizerController.registerTaskOrganizer: List<TaskAppearedInfo> as an empty ParceledListSlice
-            ("android.window.ITaskOrganizerController", 1) => {
+            // IDisplayAreaOrganizerController.registerOrganizer(organizer, feature): List<DisplayAreaAppearedInfo>, empty too (System UI's WM shell
+            // `DisplayAreaOrganizer.registerOrganizer` NPE-d on the neutral null: 3308 crashes in one stage-8 run)
+            ("android.window.IDisplayAreaOrganizerController", 1) if self.svc.is_some() => {
+                // registerOrganizer(organizer, feature): the display areas the System UI shell (RootDisplayAreaOrganizer, RootTaskDisplayAreaOrganizer)
+                // asks for. Without an answer its `SplitStatusBarHider` died on a null `DisplayAreaInfo` at every start (docs/ORACLE.md 8). Only the
+                // default display exists: FEATURE_ROOT and FEATURE_DEFAULT_TASK_CONTAINER are answered, every other feature has no area here.
+                let _organizer = data.read_strong_binder();
+                let feature = data.read_i32().unwrap_or(-1);
+                let infos = match (feature, &self.svc) {
+                    (0 | 1, Some(svc)) => vec![DisplayAreaAppearedInfo {
+                        info: DisplayAreaInfo { token: area_token(feature), configuration: svc.default_wire_config(), display_id: 0, feature_id: feature, root_display_area_id: 0 },
+                    }],
+                    _ => Vec::new(),
+                };
+                reply.write_i32(1);
+                ParceledListSlice::new("android.window.DisplayAreaAppearedInfo", infos).write_inline(reply);
+            }
+            ("android.window.ITaskOrganizerController", 1) | ("android.window.IDisplayAreaOrganizerController", 1) => {
                 reply.write_i32(1);
                 reply.write_i32(0);
             }
@@ -482,7 +574,7 @@ impl Remotable for NeutralController {
 
 impl IActivityTaskManager for AtmImpl {
     fn get_window_organizer_controller(&self) -> R<SpIBinder> {
-        Ok(SpIBinder::new_local(NeutralController { descriptor: "android.window.IWindowOrganizerController" }))
+        Ok(SpIBinder::new_local(NeutralController { descriptor: "android.window.IWindowOrganizerController", svc: Some(self.svc.clone()) }))
     }
 
     fn get_task_snapshot_manager(&self) -> R<SpIBinder> {
@@ -750,3 +842,29 @@ impl IActivityTaskManager for AtmImpl {
 
 #[allow(dead_code)]
 fn _unused(_: Value, _: ActivityToken, _: TaskId, _: Caller) {}
+
+#[cfg(test)]
+mod neutral_controller_tests {
+    use super::*;
+
+    fn call(descriptor: &'static str, code: u32) -> Parcel {
+        let c = NeutralController { descriptor, svc: None };
+        let mut d = Parcel::new();
+        d.write_interface_token(descriptor);
+        d.set_data_position(0).unwrap();
+        let mut r = Parcel::new();
+        c.on_transact(code, &mut d, &mut r, 0);
+        r.set_data_position(0).unwrap();
+        r
+    }
+
+    /// System UI's WM shell died on `DisplayAreaOrganizer.registerOrganizer`: `ParceledListSlice.getList()` on null (3308 crashes in one run).
+    #[test]
+    fn organizers_answer_an_empty_parceled_list_slice_not_null() {
+        for d in ["android.window.ITaskOrganizerController", "android.window.IDisplayAreaOrganizerController"] {
+            let mut r = call(d, 1);
+            assert_eq!((r.read_i32().unwrap(), r.read_i32().unwrap(), r.read_i32().unwrap()), (0, 1, 0), "{d}");
+            assert_eq!(r.data_avail(), 0);
+        }
+    }
+}

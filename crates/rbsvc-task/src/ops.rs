@@ -114,6 +114,25 @@ impl TaskService {
         self.set_task_configuration(task, c);
     }
 
+    /// [`resize_task`](Self::resize_task) with the density of THIS window (an output with another scale): bounds, dp sizes and density of the one
+    /// task change, nothing else (the display and the other tasks are left alone: freeform windows are independent).
+    pub fn resize_task_with_density(&self, task: TaskId, bounds: Rect, density_dpi: i32) {
+        let (w, h) = ((bounds.right as i64 - bounds.left as i64), (bounds.bottom as i64 - bounds.top as i64));
+        if w <= 0 || h <= 0 || w > 100_000 || h > 100_000 {
+            return;
+        }
+        let mut c: CoreConfig = {
+            let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.x.task_cfg.get(&task).cloned().unwrap_or_else(|| st.x.default_cfg.clone())
+        };
+        c.bounds = [bounds.left, bounds.top, bounds.right, bounds.bottom];
+        c.density_dpi = density_dpi.max(1);
+        let d = c.density_dpi as i64;
+        c.screen_width_dp = (w * 160 / d) as i32;
+        c.screen_height_dp = (h * 160 / d) as i32;
+        self.set_task_configuration(task, c);
+    }
+
     /// `back` on the top resumed activity (what the shell sends for a back gesture).
     pub fn back_on_focused(&self) {
         self.with_state(|st| {
@@ -441,6 +460,12 @@ impl TaskService {
 
     /// `finishActivity(token, resultCode, resultData, finishTask)`.
     pub fn finish_activity(&self, t: rbtask::ActivityToken, code: i32, data: Option<WireIntent>, finish_task: i32) -> bool {
+        // a result that carries `FLAG_GRANT_READ_URI_PERMISSION` (the document picker's: the picked file) gives the activity that asked access to those URIs
+        if let Some(d) = data.as_ref().filter(|d| d.flags & 0x3 != 0) {
+            if let Some((package, uid)) = self.with_state(|st| st.core.0.result_target(t)) {
+                self.grant_uris(d, uid, &package, 0);
+            }
+        }
         self.with_state(|st| {
             let d = data.as_ref().map(|i| st.x.intents.to_core(i));
             st.core.0.finish_activity(t, code, d, finish_task)
@@ -484,15 +509,45 @@ impl TaskService {
 
     /// `setTaskDescription`.
     pub fn set_task_description(&self, t: rbtask::ActivityToken, td: TaskDescription) {
-        let info = self.with_state(|st| {
-            let task = st.core.0.task_of_activity(t)?;
+        let (info, label) = self.with_state(|st| {
+            let Some(task) = st.core.0.task_of_activity(t) else { return (None, None) };
             // only the root activity of a task names it (`ActivityRecord.setTaskDescription` -> `Task.setTaskDescription`)
+            let root = st.core.0.root_activity_of(task) == Some(t);
+            let label = root.then(|| (task, td.label.clone().filter(|l| !l.trim().is_empty())));
             st.x.task_desc.insert(task, td);
-            self.make_running_task_info(st, task)
+            (self.make_running_task_info(st, task), label)
         });
+        let t0 = std::time::Instant::now();
         if let Some(i) = info {
             self.notify_listeners(ListenerCall::DescriptionChanged(Box::new(i)));
         }
+        let t1 = t0.elapsed();
+        if let Some((task, label)) = label {
+            // outside the state lock: the shell may call back
+            self.inner.hosts.shell.task_label_changed(task, label.as_deref());
+        }
+        if t0.elapsed().as_millis() >= 20 {
+            eprintln!("rbsvc-task: set_task_description: listeners {} ms, shell task_label_changed {} ms", t1.as_millis(), (t0.elapsed() - t1).as_millis());
+        }
+    }
+
+    /// The label of the task's `TaskDescription` (its root activity's `setTaskDescription`), if it has one.
+    pub fn task_description_label(&self, task: TaskId) -> Option<String> {
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.x.task_desc.get(&task).and_then(|d| d.label.clone()).filter(|l| !l.trim().is_empty())
+    }
+
+    /// The task's root component (`Task.realActivity`): the activity whose label names the window.
+    pub fn task_root_component(&self, task: TaskId) -> Option<(String, String)> {
+        self.with_core(|c| c.task_real_activity(task).or_else(|| c.root_activity_of(task).and_then(|a| c.activity_component(a))).map(|n| (n.package, n.class)))
+    }
+
+    /// Whether the top activity of the task handles the changes of a window resize itself (`android:configChanges` has orientation, screenSize,
+    /// smallestScreenSize and screenLayout), so a resize is `onConfigurationChanged` and not a relaunch: such an app may be resized live.
+    pub fn task_handles_resize(&self, task: TaskId) -> bool {
+        use rbtask::config_bits::*;
+        let need = ORIENTATION | SCREEN_SIZE | SMALLEST_SCREEN_SIZE | SCREEN_LAYOUT;
+        self.with_core(|c| c.top_activity(task).and_then(|a| c.activity_config_changes(a)).is_some_and(|b| b & need == need))
     }
 
     /// `setRequestedOrientation`.

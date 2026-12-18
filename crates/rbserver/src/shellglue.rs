@@ -144,6 +144,54 @@ pub fn sync_grid_in_background(bridge: &Arc<ShellBridge>, pkgs: &Arc<Pkgs>) {
     }
 }
 
+/// The roles of the shell's "Default apps" page: (id, label, Android role, how candidates are found: action, category, data URI).
+const ROLES: &[(&str, &str, &str, &str, &str, &str)] = &[
+    ("browser", "Browser app", "android.app.role.BROWSER", "android.intent.action.VIEW", "android.intent.category.BROWSABLE", "http://example.com/"),
+    ("dialer", "Phone app", "android.app.role.DIALER", "android.intent.action.DIAL", "", "tel:123"),
+    ("sms", "SMS app", "android.app.role.SMS", "android.intent.action.SENDTO", "", "smsto:123"),
+    ("home", "Home app", "android.app.role.HOME", "android.intent.action.MAIN", "android.intent.category.HOME", ""),
+    ("assistant", "Assistant app", "android.app.role.ASSISTANT", "android.intent.action.ASSIST", "", ""),
+    ("gallery", "Gallery app", "android.app.role.SYSTEM_GALLERY", "android.intent.action.MAIN", "android.intent.category.APP_GALLERY", ""),
+    ("notes", "Notes app", "android.app.role.NOTES", "android.intent.action.CREATE_NOTE", "", ""),
+    ("wallet", "Wallet app", "android.app.role.WALLET", "android.intent.action.MAIN", "android.intent.category.APP_WALLET", ""),
+];
+
+/// `[{"role","label","holder":"<package>|linux|","candidates":["pkg",...]}]` for `Apps.Roles`: holders from `RoleManager`, candidates = the
+/// packages with an activity answering the role's intent (a package manager query, `MATCH_ALL`).
+fn roles_json(pm: &PmService) -> String {
+    use rbpm::intent::{Intent, Uri};
+    let Some(misc) = crate::miscface::misc_system() else { return "[]".into() };
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut out = vec![];
+    for (id, label, role, action, category, data) in ROLES {
+        if !misc.role_available(role) {
+            continue;
+        }
+        let holder = misc.role_holders(role, 0).into_iter().next().map(|h| if h == "com.rubisco.linuxbridge" { "linux".to_string() } else { h }).unwrap_or_default();
+        let mut intent = Intent { action: Some((*action).into()), ..Default::default() };
+        if !category.is_empty() {
+            intent.categories.insert((*category).into());
+        }
+        if !data.is_empty() {
+            intent.data = Some(Uri::parse(data));
+        }
+        if *id == "browser" || *id == "gallery" || *id == "home" {
+            intent.categories.insert("android.intent.category.DEFAULT".into());
+        }
+        let mut cands: Vec<String> = pm
+            .with_pm(|p| p.query_intent_activities(rbpm::Caller::system(), &intent, None, rbpm::consts::MATCH_ALL, 0))
+            .into_iter()
+            .filter_map(|r| r.activity_info.map(|a| a.c.package_name))
+            .map(|p| if p == "com.rubisco.linuxbridge" { "linux".to_string() } else { p })
+            .collect();
+        cands.sort();
+        cands.dedup();
+        let cj: Vec<String> = cands.iter().map(|c| format!("\"{}\"", esc(c))).collect();
+        out.push(format!("{{\"role\":\"{id}\",\"label\":\"{label}\",\"holder\":\"{}\",\"candidates\":[{}]}}", esc(&holder), cj.join(",")));
+    }
+    format!("[{}]", out.join(","))
+}
+
 /// Hands the bridge to the two seams that capture their host when their service is built (step 8, before [`wire_late`]):
 /// `IStatusBarService`'s effects (`statusbarface::set_host`: panels, disable flags, nav bar mode... as calls to the shell's NEW
 /// `com.rubisco.Shell.StatusBar`, `docs/core/rbshell.md` 5.7) and the screen requests of `DeviceHost` (`devicehost::set_screen`:
@@ -155,7 +203,23 @@ pub fn wire_hosts(bridge: &Arc<ShellBridge>) {
     if crate::devicehost::kind_from_env() == crate::devicehost::HostKind::Logind {
         bridge.attach_power(crate::devicehost::system_device().logind.clone());
     }
+    wire_biometrics(bridge);
     log("status bar host and screen requests wired");
+}
+
+/// `RB_BIOMETRICS=dbus`: the `auth` / `fingerprint` / `face` faces ask the Rubisco biometrics service (`com.rubisco.Biometrics` on the
+/// system bus, `DBUS_SYSTEM_BUS_ADDRESS` else the standard socket) and show `BiometricPrompt` through the shell. `RB_BIOMETRICS_USER` is the
+/// Linux user Android user 0 is (default: `USER`, then `rubisco`). Unset: no hardware, as before.
+fn wire_biometrics(bridge: &Arc<ShellBridge>) {
+    if std::env::var("RB_BIOMETRICS").as_deref() != Ok("dbus") {
+        return;
+    }
+    let addr = std::env::var("DBUS_SYSTEM_BUS_ADDRESS").unwrap_or_else(|_| "unix:path=/run/dbus/system_bus_socket".into());
+    let user = std::env::var("RB_BIOMETRICS_USER").or_else(|_| std::env::var("USER")).unwrap_or_else(|_| "rubisco".into());
+    let system = rbshell::dbus::Bus::connect(rbshell::dbus::BusConfig::with_address(&addr));
+    let host = rbshell::biometrics::DbusBiometrics::start(system, bridge.prompts().clone(), &user);
+    crate::authface::set_biometric_host(host);
+    log(&format!("biometrics: com.rubisco.Biometrics on {addr} for user {user}"));
 }
 
 /// What [`wire_late`] needs of the finished system.
@@ -165,6 +229,7 @@ pub struct Late<'a> {
     pub task: &'a TaskService,
     pub am: &'a ActivityManager,
     pub input: &'a Arc<InputGlue>,
+    pub insets: &'a Arc<crate::insetsglue::InsetsGlue>,
 }
 
 /// Step 10 of `system.rs`: everything that needs the finished services (the networking system is built in step 8):
@@ -174,6 +239,9 @@ pub fn wire_late(bridge: &Arc<ShellBridge>, l: Late<'_>) {
     let net = crate::netface::net_system();
     if let Some(n) = &net {
         n.set_vpn_consent_prompt(bridge.clone());
+    }
+    if let Some(n) = &net {
+        crate::vpnglue::wire(bridge, n);
     }
     let vpn: Option<Arc<dyn VpnConsentSink>> = net.map(|n| n as Arc<dyn VpnConsentSink>);
     bridge.attach_answers(Arc::new(CoreAnswers { perm: Some(l.perm.clone()), pm: Some(l.pm.clone()), vpn }));
@@ -186,9 +254,46 @@ pub fn wire_late(bridge: &Arc<ShellBridge>, l: Late<'_>) {
             core.force_stop_package(p, 0);
             Ok(())
         }),
-        // the phone's rotation reaches Android through the compositor's input stream (ROTATION frames), not through here
-        rotation: Box::new(|_| Ok(())),
+        // the phone's rotation also reaches Android through the compositor's input stream (ROTATION frames); `rbam rotation` and the
+        // shell's `Insets.Rotation` end in the same place
+        rotation: {
+            let insets = l.insets.clone();
+            Box::new(move |degrees| {
+                if degrees % 90 != 0 {
+                    return Err(format!("rotation {degrees}: 0, 90, 180 or 270"));
+                }
+                insets.set_rotation(degrees.rem_euclid(360) / 90);
+                Ok(())
+            })
+        },
+        roles: {
+            let pm = l.pm.clone();
+            Box::new(move || roles_json(&pm))
+        },
+        set_role: Box::new(|role, package| {
+            let Some(m) = crate::miscface::misc_system() else { return Err("no role manager".into()) };
+            let name = ROLES.iter().find(|r| r.0 == role).map(|r| r.2).ok_or_else(|| format!("unknown role {role:?}"))?;
+            let package = package.map(|p| if p == "linux" { "com.rubisco.linuxbridge" } else { p });
+            m.set_role_holder_from_host(name, package)
+        }),
+        // what keeps Android useful: open tasks (windows), foreground services (music, navigation, a download), a running VPN
+        status: {
+            let (task, am) = (l.task.clone(), l.am.core.clone());
+            Box::new(move || {
+                let all = task.running_tasks(1000, 0);
+                let tasks = all.len();
+                // the package of the focused task (rbdev checks it before it types into a test window)
+                let focus = all.iter().find(|t| t.task.is_focused).and_then(|t| t.task.top_activity.as_ref().or(t.task.base_activity.as_ref())).map(|c| c.package_name().to_string()).unwrap_or_default();
+                let fg = am.running_services(rbsvc_am::ops::Caller { pid: 0, uid: 0 }, -1).iter().filter(|s| s.foreground).count();
+                let vpn = crate::netface::net_system().is_some_and(|n| !n.vpn_statuses().is_empty());
+                format!("{{\"tasks\":{tasks},\"foreground_services\":{fg},\"vpn\":{vpn},\"focus\":\"{focus}\"}}")
+            })
+        },
     }));
+    // com.rubisco.Android.Pip: expand / close / the actions of the picture-in-picture window, called by the shell
+    bridge.export_pip(l.task.clone());
+    // com.rubisco.Shell.Insets: the shell's own description of the safe area, its rotation and the transient bars (when it serves it)
+    bridge.attach_insets(l.insets.clone());
     if bridge.config().input_socket.is_some() {
         match bridge.serve_input(l.input.clone()) {
             Ok(()) => log(format!("serving the compositor's input on {:?}", bridge.input_socket())),

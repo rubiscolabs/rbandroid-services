@@ -69,7 +69,21 @@ fn main() {
         eprintln!("rbgralloc-sm: cannot open {device}: {e}");
         std::process::exit(1);
     });
-    let sm = rbsm::ServiceManager::with_declared(declared::FragmentDeclared::new(&[], true));
+    // RBGRALLOC_EXTRA_VINTF=FILE[:FILE...]: more VINTF fragments whose AIDL instances are declared (the audio HAL: `isDeclared` decides whether
+    // audioserver takes the AIDL HAL, crates/rbaudio/config/vintf_manifest_rbaudio.xml)
+    let extra: Vec<String> = std::env::var("RBGRALLOC_EXTRA_VINTF")
+        .unwrap_or_default()
+        .split(':')
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| match std::fs::read_to_string(p) {
+            Ok(x) => Some(x),
+            Err(e) => {
+                eprintln!("rbgralloc-sm: extra VINTF fragment {p}: {e}");
+                None
+            }
+        })
+        .collect();
+    let sm = rbsm::ServiceManager::with_declared(declared::FragmentDeclared::new(&extra, true));
     if let Err(e) = ps.become_context_manager(Arc::new(sm)) {
         eprintln!("rbgralloc-sm: cannot become the context manager of {device}: {e}");
         std::process::exit(1);

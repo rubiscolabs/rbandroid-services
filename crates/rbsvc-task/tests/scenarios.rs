@@ -98,6 +98,48 @@ fn started_ab() -> (Env, std::sync::Arc<FakeApp>, rbbinder::SpIBinder) {
     (env, app, a)
 }
 
+/// Records the grants the task service asks for.
+#[derive(Default)]
+struct Grants(std::sync::Mutex<Vec<(i32, i32, String, i32)>>);
+
+impl rbsvc_task::service::UriGrantHook for Grants {
+    fn grant(&self, intent: &Intent, from_uid: i32, to_package: &str, user: i32) {
+        self.0.lock().unwrap().push((intent.flags, from_uid, to_package.to_string(), user));
+    }
+}
+
+#[test]
+fn uri_grants_follow_starts_and_results_that_ask_for_them() {
+    use rbabi_intent::Uri;
+    let (env, app, a) = started_ab();
+    let grants = std::sync::Arc::new(Grants::default());
+    env.svc.set_uri_grant_hook(grants.clone());
+    let uri = Uri::parse("content://com.example.docs/document/1");
+    // startActivity(B) with FLAG_GRANT_READ_URI_PERMISSION: the caller's uid hands the URI to B's package
+    let mut i = explicit("com.example", "com.example.B");
+    i.data = Some(uri.clone());
+    i.flags = 1;
+    assert_eq!(env.start_activity(Some(&app), "com.example", &i, Some(&a), None, 7, 0, None).unwrap(), 0);
+    env.autorespond(&app);
+    // a start without the flag grants nothing
+    assert_eq!(grants.0.lock().unwrap().clone(), vec![(1, 10100, "com.example".to_string(), 0)]);
+    // B finishes with a result that carries the flag: the activity that asked (A, package com.example) is the target, the grantor is B's uid
+    let b = env.token_binder_of(&ComponentName::new("com.example", "com.example.B")).unwrap();
+    let mut data = Intent::with_action("result.ACTION");
+    data.data = Some(uri);
+    data.flags = 1;
+    let ok = env.acc_raw(&app, 15, false, |d| {
+        d.write_strong_binder(Some(&b));
+        d.write_i32(-1);
+        rbbinder::parcelable::write_typed_object(d, Some(&data));
+        d.write_i32(0);
+    });
+    assert!(ok.unwrap().read_bool().unwrap());
+    let g = grants.0.lock().unwrap().clone();
+    assert_eq!(g.len(), 2, "{g:?}");
+    assert_eq!((g[1].0, g[1].1, g[1].2.as_str()), (1, 10100, "com.example"));
+}
+
 #[test]
 fn start_for_result_delivers_the_result_to_the_caller_before_it_resumes() {
     let (env, app, a) = started_ab();

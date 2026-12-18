@@ -25,6 +25,23 @@ use crate::intercept::*;
 use crate::pm_binder::{PmBinder, resolved_type_arg};
 use crate::service::{Shared, pm_err};
 
+/// An empty `ParceledListSlice` (typed object, 0 items).
+struct EmptySlice;
+impl Reply for EmptySlice {
+    fn write(&self, p: &mut Parcel) {
+        p.write_i32(1);
+        p.write_i32(0);
+    }
+}
+
+/// A null `ParcelFileDescriptor` (`writeTypedObject(null)`).
+struct NullFd;
+impl Reply for NullFd {
+    fn write(&self, p: &mut Parcel) {
+        p.write_i32(0)
+    }
+}
+
 fn typed_opt<T: Parcelable, U>(o: Option<U>, f: impl FnOnce(&U) -> T) -> Typed<T> {
     Typed(o.as_ref().map(f))
 }
@@ -244,6 +261,59 @@ fn install_handlers(ic: &mut Intercept, sh: &Arc<Shared>) {
         let pkg = d.a_str()?;
         let list = s.with_pm(|pm| pm.get_all_intent_filters(c, &pkg));
         Ok(Slice::<IntentFilter> { class: classes::INTENT_FILTER, items: list.iter().map(filter_to_wire).collect() })
+    });
+    // requestPackageChecksums(String, boolean includeSplits, int optional, int required, in List trustedInstallers, IOnChecksumsReadyListener, int userId):
+    // the whole-file digests and the fs-verity root of the package's APKs, handed to the listener from a worker thread (`checksums.rs`)
+    on!(t::REQUEST_PACKAGE_CHECKSUMS, |s, d, c| {
+        let (pkg, include_splits, _optional, required) = (d.a_str()?, d.a_bool()?, d.a_i32()?, d.a_i32()?);
+        // `List trustedInstallers`: -1 for null, else `writeList`: a count and a typed value (`VAL_BYTEARRAY` = 13: an encoded certificate) each
+        let n = d.read_i32().map_err(Status::Transport)?;
+        for _ in 0..n.max(0) {
+            if d.read_i32().map_err(Status::Transport)? != 13 {
+                return Err(Status::illegal_argument("trustedInstallers must hold encoded certificates"));
+            }
+            d.read_byte_array().map_err(Status::Transport)?;
+        }
+        let listener = d.a_binder()?;
+        let user = d.a_i32()?;
+        let u = s.user(c, user, "requestPackageChecksums")?;
+        let Some(listener) = listener else { return Err(Status::null_pointer("onChecksumsReadyListener")) };
+        // the real service throws `ParcelableException(NameNotFoundException)`; its wire form (EX_PARCELABLE) is not modelled, so an unknown package is an IllegalArgument
+        let Some(app) = s.with_pm(|pm| pm.get_application_info(c, &pkg, 0, u)) else {
+            return Err(Status::illegal_argument(format!("Unknown package: {pkg}")));
+        };
+        let mut files = vec![(None, app.source_dir.clone())];
+        if include_splits {
+            for (i, dir) in app.split_source_dirs.iter().enumerate() {
+                files.push((app.split_names.get(i).cloned(), dir.clone()));
+            }
+        }
+        std::thread::spawn(move || {
+            let list = crate::checksums::checksums_of(&files, required);
+            crate::checksums::send_checksums(&listener, &list);
+        });
+        Ok(())
+    });
+    // getAppMetadataFd(String packageName, int userId): `@EnforcePermission(GET_APP_METADATA)`; the file exists only when the installer provided app
+    // metadata with the install (`ps.getAppMetadataFilePath()`), which no installer of this image does: null, like `getAppMetadataSource` = APP_METADATA_SOURCE_UNKNOWN.
+    // The permission controller called it for every package and died on UnsupportedOperationException (801 crashes in one desktop session).
+    on!(t::GET_APP_METADATA_FD, |s, d, c| {
+        let (pkg, user) = (d.a_str()?, d.a_i32()?);
+        if !(matches!(c.uid, 0 | 1000) || s.perms.check_uid_permission(c.uid, "android.permission.GET_APP_METADATA")) {
+            return Err(Status::security("Access denied, requires: android.permission.GET_APP_METADATA"));
+        }
+        let u = s.user(c, user, "getAppMetadataFd")?;
+        if s.with_pm(|pm| pm.get_application_info(c, &pkg, rbpm::consts::MATCH_UNINSTALLED_PACKAGES, u)).is_none() {
+            // the real service throws `ParcelableException(NameNotFoundException)` (EX_PARCELABLE, not modelled here)
+            return Err(Status::illegal_argument(format!("Unknown package: {pkg}")));
+        }
+        Ok(NullFd)
+    });
+    // queryProperty(String propertyName, int componentType): `ParceledListSlice<PackageManager.Property>` of the `<property>` elements with that name in the
+    // manifests the caller can see. rbpm does not parse `<property>`, so the list is empty (documented limit; `getPropertyAsUser` stays unsupported).
+    on!(t::QUERY_PROPERTY, |_s, d, _c| {
+        let (_name, _component_type) = (d.a_str()?, d.a_i32()?);
+        Ok(EmptySlice)
     });
     on!(t::GET_INSTANT_APPS, |_s, _d, _c| { Ok(Slice::<InstantAppInfo> { class: classes::INSTANT_APP_INFO, items: vec![] }) });
     on!(t::GET_SHARED_LIBRARIES, |s, d, c| {

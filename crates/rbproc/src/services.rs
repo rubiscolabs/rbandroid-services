@@ -35,6 +35,10 @@ pub struct StartServiceRequest {
     pub instance_name: Option<String>,
     /// `Intent.FLAG_FROM_BACKGROUND` on the intent.
     pub from_background: bool,
+    /// The system starts the app's process to bind a service of it (`JobServiceContext`'s `bindServiceAsUser`): a bind is never
+    /// subject to the background-start check of plain starts (AOSP `bringUpServiceLocked` only checks `startRequested` services),
+    /// so the stand-in start skips it. A user's background restriction (forced standby) still applies.
+    pub system_bind: bool,
 }
 
 impl StartServiceRequest {
@@ -49,6 +53,7 @@ impl StartServiceRequest {
             user: user_id_of(uid),
             instance_name: None,
             from_background: false,
+            system_bind: false,
         }
     }
 }
@@ -202,7 +207,7 @@ impl ProcessManager {
         }
 
         // Background check for plain starts.
-        if forced_standby || (!self.sr(sid).start_requested && !fg_required) {
+        if forced_standby || (!self.sr(sid).start_requested && !fg_required && !req.system_bind) {
             let allowed = self.app_start_mode(app_uid, &app_pkg, app_target, req.calling_pid, false, false, forced_standby);
             if allowed != APP_START_MODE_NORMAL {
                 if allowed == APP_START_MODE_DELAYED || force_silent_abort {
@@ -575,8 +580,14 @@ impl ProcessManager {
             req.process_name = proc_name.clone();
             req.isolated = isolated;
             req.from_background = from_bg;
+            // `ActiveServices.bringUpServiceLocked`: isolated services of the WebView package are forked from the WebView zygote,
+            // unless they ask for their own app zygote
+            if isolated && self.webview_zygote_package.as_deref() == Some(app_info.package_name.as_str()) {
+                req.hosting.uses_webview_zygote = true;
+            }
             if self.sr(sid).info.flags & SERVICE_FLAG_USE_APP_ZYGOTE != 0 {
                 req.hosting.uses_app_zygote = true;
+                req.hosting.uses_webview_zygote = false;
             }
             match self.start_process_inner(req) {
                 StartOutcome::Started(p) | StartOutcome::Existing(p) => app = Some(p),

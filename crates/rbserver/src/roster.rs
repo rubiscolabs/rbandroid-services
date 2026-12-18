@@ -69,6 +69,7 @@ pub const ROSTER: &[(&str, &str, &str)] = &[
     ("location", "android.location.ILocationManager", "android/app/SystemServiceRegistry.java"),
     ("lock_settings", "com.android.internal.widget.ILockSettings", "android/security/keystore/recovery/RecoveryController.java"),
     ("media_metrics", "android.media.metrics.IMediaMetricsManager", "android/app/SystemServiceRegistry.java"),
+    ("media_router", "android.media.IMediaRouterService", "(manual)"),
     ("midi", "android.media.midi.IMidiManager", "android/app/SystemServiceRegistry.java"),
     ("mount", "android.os.storage.IStorageManager", "android/os/StrictMode.java"),
     ("music_recognition", "android.media.musicrecognition.IMusicRecognitionManager", "android/app/SystemServiceRegistry.java"),

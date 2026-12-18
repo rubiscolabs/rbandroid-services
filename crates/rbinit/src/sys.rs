@@ -100,8 +100,35 @@ pub fn bind(src: impl AsRef<Path>, target: impl AsRef<Path>, rec: bool) -> io::R
 }
 
 /// Make an existing mount point read-only (bind remount).
+///
+/// A bind mount of a file on a tmpfs/other mount that has `nosuid,nodev,...` (the phone's `/run/user/UID`) inherits those flags as LOCKED ones in a
+/// user namespace: a remount that does not repeat them fails with EPERM. So the target's own flags (statvfs) are carried over.
 pub fn remount_ro(target: impl AsRef<Path>) -> io::Result<()> {
-    mount("none", target, None, libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY, None)
+    remount_bind_with(target, libc::MS_RDONLY)
+}
+
+/// Remount an existing bind mount point adding `extra` flags (`MS_RDONLY`, `MS_NOSUID | MS_NODEV`, ...), keeping the flags it has.
+pub fn remount_bind_with(target: impl AsRef<Path>, extra: libc::c_ulong) -> io::Result<()> {
+    let target = target.as_ref();
+    let mut keep: libc::c_ulong = 0;
+    if let Ok(c) = cstr(target) {
+        // SAFETY: statvfs on a valid NUL-terminated path with a zeroed out-struct.
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c.as_ptr(), &mut st) } == 0 {
+            for (st_flag, ms_flag) in [
+                (libc::ST_NOSUID, libc::MS_NOSUID),
+                (libc::ST_NODEV, libc::MS_NODEV),
+                (libc::ST_NOEXEC, libc::MS_NOEXEC),
+                (libc::ST_NOATIME, libc::MS_NOATIME),
+                (libc::ST_NODIRATIME, libc::MS_NODIRATIME),
+            ] {
+                if st.f_flag & st_flag != 0 {
+                    keep |= ms_flag;
+                }
+            }
+        }
+    }
+    mount("none", target, None, libc::MS_REMOUNT | libc::MS_BIND | extra | keep, None)
 }
 
 pub fn set_propagation(target: impl AsRef<Path>, flag: u64) -> io::Result<()> {

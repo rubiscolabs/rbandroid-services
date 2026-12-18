@@ -6,7 +6,7 @@
 //! core intent's opaque `extras` field, and a cache of wire `ActivityInfo`s keyed by component.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rbabi_app::{
     ActivityInfo as WireInfo, Configuration as WireConfig, LocaleList, UI_MODE_NIGHT_NO, UI_MODE_NIGHT_YES,
@@ -76,7 +76,20 @@ pub fn info_to_core(w: &WireInfo, translucent: bool) -> CoreInfo {
 #[derive(Default)]
 pub struct IntentTable {
     next: u64,
-    map: HashMap<u64, Arc<WireIntent>>,
+    map: Arc<Mutex<HashMap<u64, Arc<WireIntent>>>>,
+}
+
+/// Read access to an [`IntentTable`] from code that runs under the service lock (the activity result observer): the core's
+/// intents are 8-byte handles, this gives the wire intent back.
+#[derive(Clone)]
+pub struct IntentLookup(Arc<Mutex<HashMap<u64, Arc<WireIntent>>>>);
+
+impl IntentLookup {
+    /// The wire intent a core intent stands for (as stored when it was sent; the core's own later changes are not laid over it).
+    pub fn get(&self, c: &CoreIntent) -> Option<Arc<WireIntent>> {
+        let h = handle_of(c)?;
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).get(&h).cloned()
+    }
 }
 
 fn handle_of(c: &CoreIntent) -> Option<u64> {
@@ -86,18 +99,18 @@ fn handle_of(c: &CoreIntent) -> Option<u64> {
 
 impl IntentTable {
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     /// Stores `w` and returns the core intent that stands for it.
     pub fn to_core(&mut self, w: &WireIntent) -> CoreIntent {
         self.next += 1;
         let id = self.next;
-        self.map.insert(id, Arc::new(w.clone()));
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).insert(id, Arc::new(w.clone()));
         let categories: BTreeSet<String> = w.categories().iter().map(String::from).collect();
         CoreIntent {
             action: w.action.clone(),
@@ -116,8 +129,8 @@ impl IntentTable {
     /// (flags, component, ...) laid over it. A core intent the table has never seen (made by the core
     /// itself) is built from its fields.
     pub fn to_wire(&self, c: &CoreIntent) -> WireIntent {
-        let mut w = match handle_of(c).and_then(|h| self.map.get(&h)) {
-            Some(orig) => (**orig).clone(),
+        let mut w = match handle_of(c).and_then(|h| self.map.lock().unwrap_or_else(|e| e.into_inner()).get(&h).cloned()) {
+            Some(orig) => (*orig).clone(),
             None => WireIntent::new(),
         };
         w.action = c.action.clone();
@@ -143,9 +156,14 @@ impl IntentTable {
         w
     }
 
+    /// A shareable read handle on the table.
+    pub fn lookup(&self) -> IntentLookup {
+        IntentLookup(self.map.clone())
+    }
+
     /// Mark-and-sweep: keeps only the handles in `live`.
     pub fn retain(&mut self, live: &HashSet<u64>) {
-        self.map.retain(|k, _| live.contains(k));
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| live.contains(k));
     }
 }
 

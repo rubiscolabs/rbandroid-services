@@ -9,17 +9,26 @@
 //! Design, thread model, failure modes and what is missing: `docs/core/rbwayland.md`.
 
 pub mod api;
+pub(crate) mod capture;
 pub mod conn;
+pub mod data;
+pub mod decor;
+pub mod font;
 pub mod geom;
 pub mod input;
+pub mod pipchrome;
 pub mod presenter;
 pub mod proto;
 pub mod runner;
+pub mod splash;
 pub mod wire;
+pub mod yuvconv;
 
 pub use api::*;
+pub use data::{DataCaps, DataMode, DataSink, DataSource, OfferInfo, ReadError, Selection, StaticSource};
 pub use input::{InputEvent, InputSink};
-pub use runner::{channel, Handle, Link, WaylandHost};
+pub use runner::{channel, DataHandle, Handle, Link, WaylandHost};
+pub use splash::{SplashImage, StartingContent};
 
 /// `RBWAYLAND_DEBUG=1` prints what the dispatch thread does.
 pub(crate) fn debug_enabled() -> bool {

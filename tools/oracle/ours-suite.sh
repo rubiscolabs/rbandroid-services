@@ -31,4 +31,7 @@ flock "$lock" tools/android/boot/run-stage.sh 8 "${fresh[@]}" -- --oracle --orac
 # the console shows every logcat line as `[log main] TIME PID TID I RbSuite: RESULT ...`; the driver's own `ORACLE RESULT` echo repeats them: take the log lines (also when the run died)
 sed -n 's/^\[log [a-z]*\] .* RbSuite: \(RESULT oracle\..*\)$/\1/p' "$log" | tr -d '\r' | awk '!seen[$2]++' > "$out"
 
+# service list + per-transaction replies: from /out when the runner shares it, else from the console (`ORACLE-SVC NN<TAB>name: [descriptor]` / `ORACLE-CALL name code method firstword`)
+[ -s "$RB_OUT_DIR/service-list.txt" ] || sed -n 's/^ORACLE-SVC \([0-9][0-9]*[[:space:]].*\)$/\1/p' "$log" | tr -d '\r' > "$RB_OUT_DIR/service-list.txt"
+[ -s "$RB_OUT_DIR/svc-calls.txt" ] || sed -n 's/^ORACLE-CALL \(.*\)$/\1/p' "$log" | tr -d '\r' > "$RB_OUT_DIR/svc-calls.txt"
 echo "ours ($runner): $(grep -c ' PASS ' "$out" || true) PASS, $(grep -c ' FAIL ' "$out" || true) FAIL -> $out (log $log, $(( $(date +%s) - w0 )) s)"

@@ -34,6 +34,8 @@ fn effect_app(e: &Effect) -> Option<AppThread> {
         | Effect::ActivityResult { app, .. }
         | Effect::ConfigChange { app, .. }
         | Effect::Relaunch { app, .. }
+        | Effect::EnterPipRequested { app, .. }
+        | Effect::PipUiState { app, .. }
         | Effect::TopResumedChange { app, .. } => *app,
         _ => return None,
     })
@@ -106,7 +108,11 @@ impl Shadow {
                 self.state.remove(token);
                 self.top_true.remove(token);
             }
-            Effect::NewIntent { token, .. } | Effect::ActivityResult { token, .. } | Effect::ConfigChange { token, .. } => {
+            Effect::NewIntent { token, .. }
+            | Effect::ActivityResult { token, .. }
+            | Effect::ConfigChange { token, .. }
+            | Effect::EnterPipRequested { token, .. }
+            | Effect::PipUiState { token, .. } => {
                 need(self, *token, "item");
             }
             Effect::Relaunch { token, then, .. } => {
@@ -173,6 +179,9 @@ pub fn name(e: &Effect) -> Option<String> {
         Effect::Relaunch { token, .. } => format!("relaunch#{}", token.0),
         Effect::TopResumedChange { token, on_top, .. } => format!("top#{}{}", token.0, if *on_top { "+" } else { "-" }),
         Effect::RequestFinish { token } => format!("reqfinish#{}", token.0),
+        Effect::EnterPipRequested { token, .. } => format!("pipreq#{}", token.0),
+        Effect::PipUiState { token, .. } => format!("pipui#{}", token.0),
+        Effect::PipModeChanged { task, pinned } => format!("pip{}{task}", if *pinned { "+" } else { "-" }),
         Effect::TaskCreated { task, .. } => format!("task+{task}"),
         Effect::TaskRemoved { task } => format!("task-{task}"),
         Effect::TaskToFront { task } => format!("front:{task}"),
@@ -212,8 +221,16 @@ impl H {
     }
 
     pub fn with_config(cfg: TaskManagerConfig) -> Self {
+        Self::with_manager(TaskManager::new(cfg))
+    }
+
+    pub fn with_policy(cfg: TaskManagerConfig, policy: Box<dyn Policy>) -> Self {
+        Self::with_manager(TaskManager::with_policy(cfg, policy))
+    }
+
+    fn with_manager(tm: TaskManager) -> Self {
         Self {
-            tm: TaskManager::new(cfg),
+            tm,
             log: vec![],
             now: 0,
             shadow: Shadow::default(),

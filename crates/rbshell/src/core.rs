@@ -73,18 +73,25 @@ pub trait PromptCore: Send + Sync {
     fn install_answered(&self, session_id: i32, accepted: bool);
     fn uninstall_answered(&self, token: i32, accepted: bool);
     fn vpn_answered(&self, package: &str, user_id: i32, granted: bool);
+    /// The answer to "`package` wants to route your whole device" (`VpnScope::System`).
+    fn vpn_scope_answered(&self, _package: &str, _user_id: i32, _granted: bool) {}
 }
 
 /// The VPN consent answer goes to `rbnet` (`ConnectivityService::vpn_consent_result`); that service is not wired in
 /// `rbserver` yet, so the composition supplies this.
 pub trait VpnConsentSink: Send + Sync {
     fn vpn_consent_result(&self, user_id: i32, package: &str, granted: bool);
+    /// The answer to the "route your whole device" prompt.
+    fn vpn_scope_consent_result(&self, _user_id: i32, _package: &str, _granted: bool) {}
 }
 
 /// The network system is the real VPN consent sink: `CoreAnswers { vpn: Some(net_system), .. }`.
 impl VpnConsentSink for rbsvc_net::NetSystem {
     fn vpn_consent_result(&self, user_id: i32, package: &str, granted: bool) {
         rbsvc_net::NetSystem::vpn_consent_result(self, user_id, package, granted)
+    }
+    fn vpn_scope_consent_result(&self, user_id: i32, package: &str, granted: bool) {
+        rbsvc_net::NetSystem::vpn_scope_consent_result(self, user_id, package, granted)
     }
 }
 
@@ -124,6 +131,11 @@ impl PromptCore for CoreAnswers {
     fn vpn_answered(&self, package: &str, user_id: i32, granted: bool) {
         if let Some(v) = &self.vpn {
             v.vpn_consent_result(user_id, package, granted);
+        }
+    }
+    fn vpn_scope_answered(&self, package: &str, user_id: i32, granted: bool) {
+        if let Some(v) = &self.vpn {
+            v.vpn_scope_consent_result(user_id, package, granted);
         }
     }
 }

@@ -11,3 +11,4 @@ rbabi-base = { path = "../rbabi-base" }
 rbabi-intent = { path = "../rbabi-intent" }
 rbabi-app = { path = "../rbabi-app" }
 rbabi-window = { path = "../rbabi-window" }
+rbabi-notif = { path = "../rbabi-notif" }

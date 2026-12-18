@@ -26,8 +26,34 @@ pub struct TaskBridge {
     pub pm: OnceLock<Arc<crate::pmglue::Pkgs>>,
     pub task: OnceLock<TaskService>,
     pub am: OnceLock<Arc<Core>>,
+    /// The package-manager service: an installer app that dies leaves no one to answer its install confirmation (`process_died`).
+    pub pm_service: OnceLock<rbsvc_pm::PmService>,
     pub perm: Arc<PermService>,
     pub log: bool,
+}
+
+/// What a force-stopped package leaves behind in other services (`ActivityManagerService.forceStopPackageLocked` broadcasts
+/// `ACTION_PACKAGE_RESTARTED`; the installer service abandons the stopped app's sessions, the notification service cancels its notifications).
+pub struct ForceStopCleanup {
+    pub pm: rbsvc_pm::PmService,
+    pub notify: rbsvc_notify::NotifyServer,
+    pub log: bool,
+}
+
+impl rbsvc_am::CodeHandler for ForceStopCleanup {
+    fn codes(&self) -> &[u32] {
+        &[]
+    }
+    fn transact(&self, _code: u32, _data: &mut rbbinder::Parcel, _reply: &mut rbbinder::Parcel, _flags: u32) -> rbbinder::StatusT {
+        rbbinder::status::UNKNOWN_TRANSACTION
+    }
+    fn package_force_stopped(&self, package: &str, user_id: i32) {
+        let n = self.pm.abandon_sessions_of_installer(package, false);
+        self.notify.on_package_restarted(package, if user_id < 0 { 0 } else { user_id });
+        if self.log || n > 0 {
+            eprintln!("rbserver: am: force-stop {package} (user {user_id}): {n} install session(s) abandoned, notifications cancelled");
+        }
+    }
 }
 
 impl ProcessEventsSink for TaskBridge {
@@ -110,6 +136,13 @@ impl ProcessEventsSink for TaskBridge {
         if let Some(t) = self.task.get() {
             t.process_died(d.pid);
         }
+        // the installer app's main process (named like the package) is gone: its sessions that wait for the user can never be answered
+        if let Some(pm) = self.pm_service.get() {
+            let n = pm.abandon_sessions_of_installer(&d.process_name, true);
+            if n > 0 {
+                eprintln!("rbserver: am: installer {} died: {n} session(s) waiting for the user abandoned", d.process_name);
+            }
+        }
     }
     fn uid_changed(&self, c: &rbproc::UidChange) {
         // UID_CHANGE_GONE = 1 << 0 (ActivityManager.UID_OBSERVER_GONE); the state is what rbperm tracks
@@ -156,6 +189,8 @@ fn extra_value(e: &Extra) -> Value {
 /// `PackageManager` -> activity manager.
 pub struct PmBroadcasts {
     pub am: OnceLock<ActivityManager>,
+    /// The WebView update service: it follows `PACKAGE_ADDED/REMOVED/CHANGED` of its providers.
+    pub webview: OnceLock<Arc<crate::webviewglue::WebViewGlue>>,
     pub perm: Arc<PermGlue>,
     pub log: bool,
 }
@@ -164,6 +199,17 @@ impl BroadcastSink for PmBroadcasts {
     fn broadcast(&self, b: &Broadcast) {
         // the package manager lock is released here: hand the permission service what the install produced first
         self.perm.sync();
+        if let (Some(wv), Some(pkg)) = (self.webview.get(), b.data_package.as_ref()) {
+            if b.action.starts_with("android.intent.action.PACKAGE_") {
+                let (wv, action, pkg) = (wv.clone(), b.action.clone(), pkg.clone());
+                let replacing = b.flag("android.intent.extra.REPLACING");
+                let entire = match b.extras.get("android.intent.extra.changed_component_name_list") {
+                    Some(Extra::StrList(l)) => l.iter().any(|c| *c == pkg),
+                    _ => true,
+                };
+                pm_worker(Box::new(move || wv.on_package_broadcast(&action, &pkg, replacing, entire)));
+            }
+        }
         let Some(am) = self.am.get() else { return };
         let mut i = BcIntent::new(&b.action);
         if let Some(p) = &b.data_package {
@@ -251,7 +297,13 @@ pub struct BootInfo(pub rbsvc_am::boot::DefaultBootInfo);
 
 impl rbsvc_am::BootInfo for BootInfo {
     fn configuration(&self) -> rbabi_app::Configuration {
-        self.0.configuration()
+        let mut c = self.0.configuration();
+        // the night mode as it is now (UiModeManager / the host's theme), not the boot-time default
+        let night = crate::effectglue::UI_MODE_NIGHT_BITS.load(std::sync::atomic::Ordering::SeqCst);
+        if night != 0 {
+            c.ui_mode = (c.ui_mode & !rbabi_app::UI_MODE_NIGHT_MASK) | night;
+        }
+        c
     }
     fn compat_info(&self, app: &rbabi_app::ApplicationInfo) -> rbabi_app::CompatibilityInfo {
         self.0.compat_info(app)

@@ -100,6 +100,8 @@ pub struct ProcessManager {
     pub(crate) crash_times: BTreeMap<(String, Uid), Millis>,
     pub(crate) crash_counts: BTreeMap<(String, Uid), (Millis, u32)>,
     pub(crate) pending_top_uids: BTreeSet<Uid>,
+    /// `WebViewZygote.getPackageName()` while the WebView zygote runs: isolated services of this package are forked from it.
+    pub(crate) webview_zygote_package: Option<String>,
 
     // ---- global inputs ----
     pub(crate) top_app: Option<ProcId>,
@@ -162,6 +164,7 @@ impl ProcessManager {
             crash_times: BTreeMap::new(),
             crash_counts: BTreeMap::new(),
             pending_top_uids: BTreeSet::new(),
+            webview_zygote_package: None,
             top_app: None,
             awake: true,
             adj_seq: 0,
@@ -448,6 +451,13 @@ impl ProcessManager {
             }
         })
     }
+
+    /// `WebViewZygote.onWebViewProviderChanged` / `stopZygote`: the package whose isolated services are started from the WebView
+    /// zygote (`None` = no WebView zygote: they come from the regular zygote like any isolated process).
+    pub fn set_webview_zygote_package(&mut self, package: Option<String>) {
+        self.webview_zygote_package = package;
+    }
+
 
     /// `PendingStartActivityUids`: the uid is about to get a top activity (an activity start
     /// is in flight); background service starts into it are allowed meanwhile.

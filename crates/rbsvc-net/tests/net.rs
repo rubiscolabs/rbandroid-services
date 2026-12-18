@@ -473,6 +473,117 @@ fn vpn_prepare_consent_establish_and_status() {
 }
 
 #[test]
+fn vpn_scope_exclusions_profile_store_and_watchers_through_the_binder_face_and_the_system() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = std::env::temp_dir().join(format!("rbsvc-net-scope-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let env = Arc::new(OpenEnv::default());
+    env.add_package(VPN_PKG, VPN_UID);
+    env.add_package("com.example.excluded", 10_070);
+    env.add_vpn_service(VPN_PKG, VPN_CLASS);
+    let file = dir.join("vpn.json");
+    std::fs::create_dir_all(&dir).unwrap();
+    let sys = NetSystem::new(env, Arc::new(RecordingSink::default()), None, NetOptions { vpn_status_file: Some(file.clone()), state_dir: Some(dir.join("state")), ..Default::default() });
+    sys.set_tun_device(Box::new(rbnet::tun::FakeTun::default()));
+    sys.host_network_changed(eth());
+    let prompt = Arc::new(rbsvc_net::RecordingVpnPrompt::default());
+    sys.set_vpn_consent_prompt(prompt.clone());
+    let faces: std::collections::HashMap<_, _> = rbsvc_net::faces(&sys).into_iter().collect();
+    let call = |m: &str, f: &dyn Fn(&mut Parcel)| {
+        let rows = SERVICES.iter().find(|s| s.0 == "vpn_management").unwrap().2;
+        let code = rows.iter().position(|r| r.0 == m).unwrap() as u32 + 1;
+        let mut d = Parcel::new();
+        d.write_interface_token("android.net.IVpnManager");
+        f(&mut d);
+        let mut r = faces["vpn_management"].transact(code, &d, 0).unwrap();
+        Status::read_header(&mut r).map(|_| r)
+    };
+    let changes = Arc::new(AtomicUsize::new(0));
+    let c2 = changes.clone();
+    sys.watch_vpns(move |_| {
+        c2.fetch_add(1, Ordering::SeqCst);
+    });
+    *sys.identity_override.lock().unwrap() = Some((1000, 1));
+    call("setVpnPackageAuthorization", &|p| {
+        p.write_string16(Some(VPN_PKG));
+        p.write_i32(0);
+        p.write_i32(1);
+    })
+    .unwrap();
+    call("prepareVpn", &|p| {
+        p.write_string16(None);
+        p.write_string16(Some(VPN_PKG));
+        p.write_i32(0);
+    })
+    .unwrap();
+    *sys.identity_override.lock().unwrap() = Some((VPN_UID, 100));
+    call("establishVpn", &|p| rbbinder::parcelable::write_typed_object(p, Some(&vpn_config()))).unwrap();
+    assert!(changes.load(Ordering::SeqCst) >= 2, "the watcher heard the VPN come up");
+    assert_eq!(sys.vpn_statuses().len(), 1);
+    assert_eq!(sys.vpn_status(0).unwrap().scope, rbnet::vpn::VpnScope::AndroidOnly);
+
+    // scope: an unconfirmed request raises the prompt, the answer flips it, the file and the watchers follow
+    use rbnet::vpn::{ScopeAuthority, ScopeOutcome, VpnScope};
+    assert_eq!(sys.set_vpn_scope(0, VpnScope::System, ScopeAuthority::Unconfirmed, false).unwrap(), ScopeOutcome::NeedsConsent);
+    assert_eq!(prompt.0.lock().unwrap().last().unwrap(), &(format!("scope:{VPN_PKG}"), 0));
+    sys.vpn_scope_consent_result(0, VPN_PKG, true);
+    assert_eq!(sys.vpn_status(0).unwrap().scope, VpnScope::System);
+    let json = std::fs::read_to_string(&file).unwrap();
+    assert!(json.contains("\"scope\":\"system\"") && json.contains("\"bypassable\":false"), "{json}");
+    // the system can end the VPN
+    assert!(sys.disconnect_vpn(0));
+    assert!(sys.vpn_status(0).is_none());
+    assert!(std::fs::read_to_string(&file).unwrap().contains("\"connected\":false"));
+
+    // app exclusion list over binder (system caller): set, get
+    *sys.identity_override.lock().unwrap() = Some((1000, 1));
+    let mut r = call("setAppExclusionList", &|p| {
+        p.write_i32(0);
+        p.write_string16(Some(VPN_PKG));
+        rbabi_net::util::write_string_list(p, Some(&["com.example.excluded".to_string()]));
+    })
+    .unwrap();
+    assert!(r.read_bool().unwrap());
+    let mut r = call("getAppExclusionList", &|p| {
+        p.write_i32(0);
+        p.write_string16(Some(VPN_PKG));
+    })
+    .unwrap();
+    assert_eq!(rbabi_net::util::read_string_list(&mut r).unwrap(), Some(vec!["com.example.excluded".to_string()]));
+    // the platform VPN profile APIs say what they are
+    let mut r = call("getLegacyVpnInfo", &|p| p.write_i32(0)).unwrap();
+    assert_eq!(r.read_i32().unwrap(), 0, "null LegacyVpnInfo");
+    let mut r = call("updateLockdownVpn", &|_| {}).unwrap();
+    assert!(!r.read_bool().unwrap());
+    let mut r = call("provisionVpnProfile", &|_| {}).unwrap();
+    assert!(!r.read_bool().unwrap());
+    let mut r = call("putIntoVpnProfileStore", &|p| {
+        p.write_string16(Some("VPN_p1"));
+        p.write_byte_array(Some(&[7, 8, 9]));
+    })
+    .unwrap();
+    assert!(r.read_bool().unwrap());
+    let mut r = call("getFromVpnProfileStore", &|p| p.write_string16(Some("VPN_p1"))).unwrap();
+    assert_eq!(r.read_byte_array().unwrap(), Some(vec![7, 8, 9]));
+    // an app is not the system
+    *sys.identity_override.lock().unwrap() = Some((VPN_UID, 100));
+    let mut r = call("putIntoVpnProfileStore", &|p| {
+        p.write_string16(Some("VPN_evil"));
+        p.write_byte_array(Some(&[1]));
+    })
+    .unwrap();
+    assert!(!r.read_bool().unwrap());
+    // the exclusion survives a "restart": a new system on the same state dir
+    let env2 = Arc::new(OpenEnv::default());
+    env2.add_package(VPN_PKG, VPN_UID);
+    let sys2 = NetSystem::new(env2, Arc::new(RecordingSink::default()), None, NetOptions { state_dir: Some(dir.join("state")), ..Default::default() });
+    sys2.with_core(|c, h| c.cs.vpn_user_start(h, 0));
+    let caller = rbnet::Caller::new(1000, 1, "android");
+    assert_eq!(sys2.with_core(|c, h| c.cs.get_app_exclusion_list(h, &caller, 0, VPN_PKG)).unwrap(), vec!["com.example.excluded".to_string()]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn vpn_status_file_is_written() {
     let dir = std::env::temp_dir().join(format!("rbsvc-net-vpn-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

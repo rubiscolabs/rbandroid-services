@@ -65,8 +65,50 @@ pub struct FakeState {
     /// Bytes the sink holds back: `write_index - read_index`.
     pub queued_bytes: i64,
     pub fail_create: Option<u32>,
+    /// the host's default output / input as `pactl` would show them (see `host.rs`)
+    pub sink: FakeDevice,
+    pub source: FakeDevice,
+    /// SUBSCRIBE mask of the connections that asked
+    pub subscribed: u32,
     next_index: u32,
     since_request: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct FakeDevice {
+    pub index: u32,
+    pub name: String,
+    pub description: String,
+    pub volume: Vec<u32>,
+    pub mute: bool,
+    pub active_port: String,
+    /// (name, description, priority, available: 0 unknown, 1 no, 2 yes)
+    pub ports: Vec<(String, String, u32, u32)>,
+}
+
+impl FakeDevice {
+    pub fn sink() -> FakeDevice {
+        FakeDevice {
+            index: 1,
+            name: "alsa_output.fake.analog-stereo".into(),
+            description: "Fake Built-in Audio Analog Stereo".into(),
+            volume: vec![0x8000, 0x8000],
+            mute: false,
+            active_port: "analog-output-speaker".into(),
+            ports: vec![("analog-output-speaker".into(), "Speakers".into(), 10000, 2), ("analog-output-headphones".into(), "Headphones".into(), 9900, 1)],
+        }
+    }
+    pub fn source() -> FakeDevice {
+        FakeDevice {
+            index: 2,
+            name: "alsa_input.fake.analog-stereo".into(),
+            description: "Fake Built-in Audio Analog Stereo".into(),
+            volume: vec![0x10000, 0x10000],
+            mute: false,
+            active_port: "analog-input-internal-mic".into(),
+            ports: vec![("analog-input-internal-mic".into(), "Internal Microphone".into(), 8900, 2), ("analog-input-headset-mic".into(), "Headset Microphone".into(), 8700, 1)],
+        }
+    }
 }
 
 pub struct FakePulse {
@@ -109,6 +151,9 @@ impl FakePulse {
             sink_usec: 10_000,
             queued_bytes: 0,
             fail_create: None,
+            sink: FakeDevice::sink(),
+            source: FakeDevice::source(),
+            subscribed: 0,
             next_index: 100,
             since_request: 0,
         }));
@@ -142,6 +187,25 @@ impl FakePulse {
     fn send_all(&self, bytes: &[u8]) {
         for w in self.writers.lock().unwrap().iter() {
             let _ = w.lock().unwrap().write_all(bytes);
+        }
+    }
+
+    /// The default output changed behind our back (the shell's volume key, `wpctl`): update it and send the SUBSCRIBE_EVENT.
+    pub fn host_changes_sink(&self, volume: Option<Vec<u32>>, mute: Option<bool>) {
+        let (index, subscribed) = {
+            let mut st = self.state.lock().unwrap();
+            if let Some(v) = volume {
+                st.sink.volume = v;
+            }
+            if let Some(m) = mute {
+                st.sink.mute = m;
+            }
+            (st.sink.index, st.subscribed)
+        };
+        if subscribed & 1 != 0 {
+            let mut w = TagWriter::command(COMMAND_SUBSCRIBE_EVENT, u32::MAX);
+            w.u32(0x10).u32(index); // facility SINK (0) | type CHANGE (0x10)
+            self.send_all(&encode_control(w.as_bytes()));
         }
     }
 
@@ -404,8 +468,88 @@ fn handle_control(payload: &[u8], state: &Arc<Mutex<FakeState>>, streams: &mut H
             }
             vec![reply(tag, |_| {})]
         }
+        COMMAND_GET_SERVER_INFO => {
+            let (sink, source) = (st.sink.name.clone(), st.source.name.clone());
+            vec![reply(tag, |w| {
+                w.string(Some("PulseAudio (on PipeWire fake)")).string(Some("17.0.0")).string(Some("fake")).string(Some("fakehost"));
+                w.sample_spec(&SampleSpec { format: sample_format::S16LE, channels: 2, rate: 48000 });
+                w.string(Some(&sink)).string(Some(&source)).u32(0xdead);
+                w.channel_map(&[channel_position::FRONT_LEFT, channel_position::FRONT_RIGHT]);
+            })]
+        }
+        COMMAND_GET_SINK_INFO | COMMAND_GET_SOURCE_INFO | COMMAND_GET_SINK_INFO_LIST | COMMAND_GET_SOURCE_INFO_LIST => {
+            let is_sink = matches!(command, COMMAND_GET_SINK_INFO | COMMAND_GET_SINK_INFO_LIST);
+            let dev = if is_sink { st.sink.clone() } else { st.source.clone() };
+            let list = matches!(command, COMMAND_GET_SINK_INFO_LIST | COMMAND_GET_SOURCE_INFO_LIST);
+            if !list {
+                let idx = r.u32().unwrap_or(INVALID_INDEX);
+                let name = r.string().unwrap_or(None);
+                if !(idx == dev.index || name.as_deref() == Some(dev.name.as_str())) {
+                    return vec![error_reply(tag, error::NOENTITY)];
+                }
+            }
+            vec![reply(tag, |w| device_info(w, &dev, is_sink))]
+        }
+        COMMAND_SUBSCRIBE => {
+            st.subscribed |= r.u32().unwrap_or(0);
+            vec![reply(tag, |_| {})]
+        }
+        COMMAND_SET_SINK_VOLUME | COMMAND_SET_SOURCE_VOLUME => {
+            let idx = r.u32().unwrap_or(INVALID_INDEX);
+            let name = r.string().unwrap_or(None);
+            let v = r.cvolume().unwrap_or_default();
+            let dev = if command == COMMAND_SET_SINK_VOLUME { &mut st.sink } else { &mut st.source };
+            if idx == dev.index || name.as_deref() == Some(dev.name.as_str()) {
+                dev.volume = v;
+                vec![reply(tag, |_| {})]
+            } else {
+                vec![error_reply(tag, error::NOENTITY)]
+            }
+        }
+        COMMAND_SET_SINK_MUTE | COMMAND_SET_SOURCE_MUTE => {
+            let idx = r.u32().unwrap_or(INVALID_INDEX);
+            let name = r.string().unwrap_or(None);
+            let m = r.boolean().unwrap_or(false);
+            let dev = if command == COMMAND_SET_SINK_MUTE { &mut st.sink } else { &mut st.source };
+            if idx == dev.index || name.as_deref() == Some(dev.name.as_str()) {
+                dev.mute = m;
+                vec![reply(tag, |_| {})]
+            } else {
+                vec![error_reply(tag, error::NOENTITY)]
+            }
+        }
         _ => vec![error_reply(tag, error::NOTSUPPORTED)],
     }
+}
+
+/// `sink_fill_tagstruct` / `source_fill_tagstruct` of protocol-native.c (protocol 35).
+fn device_info(w: &mut TagWriter, d: &FakeDevice, is_sink: bool) {
+    w.u32(d.index).string(Some(&d.name)).string(Some(&d.description));
+    w.sample_spec(&SampleSpec { format: sample_format::S16LE, channels: 2, rate: 48000 });
+    w.channel_map(&[channel_position::FRONT_LEFT, channel_position::FRONT_RIGHT]);
+    w.u32(0); // owner module
+    w.cvolume(&d.volume).boolean(d.mute);
+    // monitor source of a sink / monitor_of_sink of a source
+    if is_sink {
+        w.u32(d.index + 100).string(Some(&format!("{}.monitor", d.name)));
+    } else {
+        w.u32(INVALID_INDEX).string(None);
+    }
+    w.usec(20_000).string(Some("fake")).u32(0x0);
+    w.proplist(&[("device.description", d.description.as_str())]);
+    w.usec(20_000); // configured latency
+    w.volume(0x10000); // base volume
+    w.u32(2); // state: SUSPENDED
+    w.u32(65537); // volume steps
+    w.u32(INVALID_INDEX); // card
+    w.u32(d.ports.len() as u32);
+    for (n, desc, prio, avail) in &d.ports {
+        // name, description, priority, available (v24), availability group (v34), type (v34)
+        w.string(Some(n)).string(Some(desc)).u32(*prio).u32(*avail).string(None).u32(0);
+    }
+    w.string(Some(&d.active_port));
+    w.u8(1); // one format: pcm
+    w.format_info(1, &[]);
 }
 
 struct ParsedCreate {

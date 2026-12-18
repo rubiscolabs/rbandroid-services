@@ -33,7 +33,7 @@ def services():
     ref = os.path.join(W, 'out/ref-service-list.txt'); ours = os.path.join(W, 'out/ours-out/service-list.txt'); calls = os.path.join(W, 'out/ours-out/svc-calls.txt')
     if not os.path.exists(ref): return None
     js, md = os.path.join(W, 'out/svc-diff.json'), os.path.join(W, 'out/svc-diff.md')
-    cmd = [sys.executable, os.path.join(here, 'svc-diff.py'), '--ref', ref, '--ours', ours, '--calls', calls, '--json', js, '--md', md]
+    cmd = [sys.executable, os.path.join(here, 'svc-diff.py'), '--ref', ref, '--ours', ours, '--calls', calls, '--log', os.path.join(W, 'out/ours-oracle.log'), '--json', js, '--md', md]
     subprocess.run(cmd, capture_output=True)
     return json.load(open(js)) if os.path.exists(js) else None
 
@@ -67,9 +67,9 @@ def md_report(P, S, C, label):
         s = S['summary']
         L += ['', '## 2. Services (`service list` + transaction coverage)', '', 'reference %d services, ours %d; both %d, missing in ours %d, extra in ours %d, descriptor differs %d.' % (
             s['ref_services'], s['ours_services'], s['both'], s['missing_in_ours'], s['extra_in_ours'], s['descriptor_differs']),
-            'Transactions probed on ours (`service call NAME CODE` for every real code of the real interface): %d handled, %d unsupported (stub / method not implemented).' % (s['transactions_handled'], s['transactions_unsupported']), '',
-            'Full table: android/work/oracle/out/svc-diff.md', '', '| service | status | real transactions | handled | unsupported |', '|---|---|---|---|---|']
-        for r in sorted(S['rows'], key=lambda r: -r['transactions'])[:40]: L.append('| %s | %s | %d | %d | %d |' % (r['service'], r['status'], r['transactions'], r['handled'], r['unsupported']))
+            'Transactions probed on ours (`service call NAME CODE` for every real code of the real interface): %d handled by a real core, %d answered neutrally by a face whose core is not wired, %d unsupported (catch-all stub / method not implemented).' % (s['transactions_handled'], s['transactions_neutral'], s['transactions_unsupported']), '',
+            'Full table: android/work/oracle/out/svc-diff.md', '', '| service | status | real transactions | handled | neutral | unsupported |', '|---|---|---|---|---|---|']
+        for r in sorted(S['rows'], key=lambda r: -r['transactions'])[:40]: L.append('| %s | %s | %d | %d | %d | %d |' % (r['service'], r['status'], r['transactions'], r['handled'], r['neutral'], r['unsupported']))
     if C:
         L += ['', '## 3. CTS (real conformance tests, `am instrument` on both)', '', '| module | ref | ours | ref-pass & ours-not |', '|---|---|---|---|']
         for m, c in C.items(): L.append('| %s | %s | %s | %d |' % (m, c['ref'], c['ours'] if c['ours_ran'] else 'not run', c['ref_pass_ours_not']))
@@ -95,7 +95,7 @@ def main():
     summ = []
     if P: summ.append('probes: ref %d (%d PASS) vs ours %d (%d PASS, %d FAIL); SAME %d, BUG %d, VALUE %d, MISSING %d, MSG %d, EXPECTED %d' % (P['ref_total'], P['ref_pass'], P['ours_total'], P['ours_pass'], P['ours_fail'],
           *[P['counts'].get(k, 0) for k in ('SAME', 'BUG', 'VALUE', 'MISSING', 'MSG', 'EXPECTED')]))
-    if S: summ.append('services: ref %d, ours %d, missing %d; transactions handled %d / unsupported %d' % (S['summary']['ref_services'], S['summary']['ours_services'], S['summary']['missing_in_ours'], S['summary']['transactions_handled'], S['summary']['transactions_unsupported']))
+    if S: summ.append('services: ref %d, ours %d, missing %d; transactions handled %d / neutral %d / unsupported %d' % (S['summary']['ref_services'], S['summary']['ours_services'], S['summary']['missing_in_ours'], S['summary']['transactions_handled'], S['summary']['transactions_neutral'], S['summary']['transactions_unsupported']))
     if C:
         for m, c in C.items(): summ.append('CTS %s: ref %s, ours %s, ref-pass/ours-not %d' % (m, c['ref'], c['ours'] if c['ours_ran'] else 'not run', c['ref_pass_ours_not']))
     print(base + '.md'); print('\n'.join(summ))

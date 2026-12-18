@@ -15,6 +15,7 @@ pub mod ids;
 pub mod insets;
 pub mod layout;
 pub mod seq;
+pub mod shell_insets;
 pub mod wm;
 
 pub use attrs::{CallerInfo, InsetsFrameProvider, LayoutParams};
@@ -25,6 +26,7 @@ pub use geom::{Insets, Point, Rect};
 pub use host::{Effect, Host, LayerParent, RecordingHost};
 pub use ids::*;
 pub use insets::{InsetsControl, InsetsSource, InsetsState};
+pub use shell_insets::{ShellInsetsSpec, ResolvedInsets};
 pub use wm::*;
 
 #[cfg(test)]

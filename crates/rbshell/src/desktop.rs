@@ -32,6 +32,59 @@ pub struct LauncherInfo {
     pub icon_path: Option<String>,
     /// The icon the manifest names (an adaptive icon when `icon_path` is `None`), for composing.
     pub icon_value: Option<ApkValue>,
+    /// What the app opens (`ACTION_VIEW` filters with `DEFAULT`): `MimeType=` of the entry (concrete types and `x-scheme-handler/*`), so
+    /// `xdg-open` and the desktop's "open with" offer the Android app (docs/core/desktop-bridges.md section 3).
+    pub open_types: Vec<String>,
+}
+
+/// Wildcard types a desktop entry cannot say: the concrete ones they stand for.
+fn expand_wildcard(m: &str) -> Vec<&'static str> {
+    match m {
+        "image/*" => vec!["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/svg+xml"],
+        "video/*" => vec!["video/mp4", "video/x-matroska", "video/webm", "video/quicktime"],
+        "audio/*" => vec!["audio/mpeg", "audio/ogg", "audio/flac", "audio/x-wav", "audio/mp4"],
+        "text/*" => vec!["text/plain", "text/html", "text/markdown", "text/csv"],
+        _ => vec![],
+    }
+}
+
+/// The `MimeType=` list of an app: its exported, enabled activities' `VIEW` + `DEFAULT` filters.
+pub fn open_types_of(m: &rbapk::ApkManifest) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    let mut add = |s: String| {
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    for a in m.application.activities.iter().chain(m.application.activity_aliases.iter()) {
+        if !a.component.enabled || !a.component.exported {
+            continue;
+        }
+        for f in a.component.intent_filters.iter().filter(|f| f.has_action("android.intent.action.VIEW") && f.has_category("android.intent.category.DEFAULT")) {
+            for d in &f.data {
+                if let Some(s) = &d.scheme {
+                    if !matches!(s.as_str(), "content" | "file" | "android-app" | "package" | "market") && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.') {
+                        add(format!("x-scheme-handler/{}", s.to_ascii_lowercase()));
+                    }
+                }
+                if let Some(t) = &d.mime_type {
+                    let t = t.to_ascii_lowercase();
+                    if t == "*/*" || t.is_empty() {
+                        continue;
+                    }
+                    if t.ends_with("/*") {
+                        for c in expand_wildcard(&t) {
+                            add(c.to_string());
+                        }
+                    } else if t.contains('/') && !t.contains(char::is_whitespace) && !t.contains(';') {
+                        add(t);
+                    }
+                }
+            }
+        }
+    }
+    out.truncate(64);
+    out
 }
 
 #[derive(Debug)]
@@ -86,7 +139,55 @@ pub fn read_launcher_info(apk_path: &Path, locale: &str) -> Result<LauncherInfo,
     // the icon: the activity's, else the application's (`PackageItemInfo.loadIcon`)
     let icon_value = launcher.component.icon.clone().or_else(|| m.application.icon.clone());
     let icon_path = icon_value.as_ref().and_then(|v| pick_raster_icon(&apk, v, &cfg));
-    Ok(LauncherInfo { package: m.package.clone(), label, component: format!("{}/{}", m.package, launcher.component.name), icon_path, icon_value })
+    let open_types = open_types_of(&m);
+    Ok(LauncherInfo { package: m.package.clone(), label, component: format!("{}/{}", m.package, launcher.component.name), icon_path, icon_value, open_types })
+}
+
+/// The label a window of the activity `class` is called by (`PackageManager`'s `ActivityInfo.loadLabel`): the activity's (or its alias') own
+/// `android:label`, else the application's, else `None` (the caller falls back to the package name). `class` may be relative (`.Main`) or whole.
+pub fn activity_label(apk_path: &Path, class: &str, locale: &str) -> Option<String> {
+    let apk = Apk::open(apk_path).ok()?;
+    let cfg = ArscConfig::phone(480, 36).with_locale(locale);
+    let m = apk.manifest_for(&cfg).ok()?;
+    let whole = |n: &str| if let Some(rest) = n.strip_prefix('.') { format!("{}.{rest}", m.package) } else if n.contains('.') { n.to_string() } else { format!("{}.{n}", m.package) };
+    let want = whole(class);
+    let own = m
+        .application
+        .activities
+        .iter()
+        .chain(m.application.activity_aliases.iter())
+        .find(|a| whole(&a.component.name) == want)
+        .and_then(|a| a.component.label.as_ref())
+        .and_then(|v| apk.string(v, &cfg))
+        .filter(|s| !s.trim().is_empty());
+    own.or_else(|| apk.app_label(&m, &cfg).filter(|s| !s.trim().is_empty()))
+}
+
+/// The launcher icon of an APK as `size x size` straight RGBA bytes (the PNG, or the composed adaptive icon), for a window's icon. `None` for a
+/// vector-only icon (no rasteriser here) or a non-square one.
+pub fn launcher_icon_rgba(apk_path: &Path, locale: &str) -> Option<(i32, Vec<u8>)> {
+    let info = read_launcher_info(apk_path, locale).ok()?;
+    let apk = Apk::open(apk_path).ok()?;
+    let png = match (&info.icon_path, &info.icon_value) {
+        (Some(p), _) => apk.read(p).ok()?,
+        (None, Some(v)) => crate::icon::compose_icon_png(&apk, v, &ArscConfig::phone(480, 36).with_locale(locale))?,
+        _ => return None,
+    };
+    let img = crate::icon::raster_decode(&png)?;
+    (img.w == img.h && img.w <= 512 && img.rgba.len() == img.w * img.h * 4).then_some((img.w as i32, img.rgba))
+}
+
+/// The icon `v` (an icon reference of the manifest) as `size x size` straight RGBA, and whether it was composed from an adaptive icon (a
+/// splash screen clips those to a circle; a legacy raster is drawn as it is). `None` for a vector-only icon or a non-square one.
+pub fn icon_image(apk: &Apk, v: &ApkValue, cfg: &ArscConfig) -> Option<(i32, Vec<u8>, bool)> {
+    // an adaptive icon first (the real one: the same picture the launcher shows); the legacy raster every such app also ships otherwise
+    let composed = apk.file_path(v, cfg).filter(|p| p.to_ascii_lowercase().ends_with(".xml")).and_then(|_| crate::icon::compose_icon_png(apk, v, cfg));
+    let (png, adaptive) = match composed {
+        Some(png) => (png, true),
+        None => (apk.read(&pick_raster_icon(apk, v, cfg).filter(|p| matches!(p.rsplit('.').next(), Some("png" | "webp")))?).ok()?, false),
+    };
+    let img = crate::icon::raster_decode(&png)?;
+    (img.w == img.h && img.w <= 512 && img.rgba.len() == img.w * img.h * 4).then_some((img.w as i32, img.rgba, adaptive))
 }
 
 /// A PNG/WebP path for an icon reference: the best-fitting one for the phone configuration; for an adaptive or
@@ -170,12 +271,18 @@ impl DesktopEntryWriter {
         let mut s = String::new();
         s.push_str("[Desktop Entry]\nType=Application\n");
         s.push_str(&format!("Name={}\n", desktop_escape(&info.label)));
-        s.push_str(&format!("Exec={}\n", self.exec_line(&info.package)));
+        // an app that opens files or links takes them as arguments (`%U`): `rbandroid launch PKG URI...`; the shell strips the field code
+        // when it launches the entry itself
+        let fields = if info.open_types.is_empty() { "" } else { " %U" };
+        s.push_str(&format!("Exec={}{fields}\n", self.exec_line(&info.package)));
         match icon {
             Some(p) => s.push_str(&format!("Icon={}\n", desktop_escape(&p.to_string_lossy()))),
             None => s.push_str("Icon=application-x-executable\n"),
         }
         s.push_str("Categories=X-WayDroid-App;\n");
+        if !info.open_types.is_empty() {
+            s.push_str(&format!("MimeType={};\n", info.open_types.join(";")));
+        }
         s.push_str("X-Purism-FormFactor=Workstation;Mobile;\n");
         s.push_str(&format!("StartupWMClass={}{}\n", self.prefix, info.package));
         s.push_str(&format!("{MARKER_KEY}=true\nX-Rubisco-AndroidPackage={}\n", info.package));
@@ -193,11 +300,13 @@ impl DesktopEntryWriter {
             }
             Err(e) => return Err(e),
         };
-        let icon = match (&info.icon_path, &info.icon_value) {
+        // an adaptive icon first (as a launcher shows it: masked to the shell's rounded square), composed from its layers (rasters, colours, vectors
+        // and gradients); the legacy raster such an app also ships only when that cannot be done
+        let composed = info.icon_value.as_ref().and_then(|v| self.compose_icon(package, apk, v));
+        let icon = match (composed, &info.icon_path) {
+            (Some(f), _) => Some(f),
             // the entry names the file as the shell sees it
-            (Some(p), _) => self.extract_icon(package, apk, p).ok(),
-            // an adaptive icon: composed from its layers when they are PNGs and colours
-            (None, Some(v)) => self.compose_icon(package, apk, v),
+            (None, Some(p)) => self.extract_icon(package, apk, p).ok(),
             (None, None) => None,
         };
         let icon = match icon {
@@ -216,7 +325,15 @@ impl DesktopEntryWriter {
         let a = Apk::open(apk).map_err(|e| DesktopError::Apk(e.to_string()))?;
         let data = a.read(inside).map_err(|e| DesktopError::Apk(e.to_string()))?;
         std::fs::create_dir_all(&self.icons_dir)?;
-        let ext = Path::new(inside).extension().and_then(|e| e.to_str()).unwrap_or("png").to_ascii_lowercase();
+        let mut ext = Path::new(inside).extension().and_then(|e| e.to_str()).unwrap_or("png").to_ascii_lowercase();
+        // a raster that is an opaque square to its corners (Discord's) gets the rounded-square shape the composed icons have
+        let data = match crate::icon::round_opaque_square(&data) {
+            Some(png) => {
+                ext = "png".into();
+                png
+            }
+            None => data,
+        };
         self.remove_icons(package);
         let path = self.icon_file(package, &ext);
         write_atomic(&path, &data)?;
@@ -357,5 +474,27 @@ impl BroadcastSink for DesktopSync {
     }
     fn launch_intent_sender(&self, package: &str, calling_package: &str, user_id: i32) -> Option<rbbinder::SpIBinder> {
         self.inner.launch_intent_sender(package, calling_package, user_id)
+    }
+}
+
+#[cfg(test)]
+mod open_types_tests {
+    use super::*;
+
+    #[test]
+    fn wildcards_are_spelled_out_and_the_entry_takes_arguments() {
+        assert_eq!(expand_wildcard("image/*").first().copied(), Some("image/png"));
+        assert!(expand_wildcard("application/*").is_empty());
+        let w = DesktopEntryWriter::new(&ShellConfig::default());
+        let mut info = LauncherInfo { package: "org.fossify.gallery".into(), label: "Gallery".into(), component: "org.fossify.gallery/.Main".into(), icon_path: None, icon_value: None, open_types: vec![] };
+        let plain = w.render(&info, None);
+        assert!(plain.contains("Exec=rbandroid launch org.fossify.gallery\n") && !plain.contains("MimeType="), "{plain}");
+        info.open_types = vec!["image/png".into(), "x-scheme-handler/geo".into()];
+        let t = w.render(&info, None);
+        assert!(t.contains("Exec=rbandroid launch org.fossify.gallery %U\n"), "{t}");
+        assert!(t.contains("MimeType=image/png;x-scheme-handler/geo;\n"), "{t}");
+        // the shell's own launch strips the field code and runs the plain command (rbmobile `launchAndroidApp`)
+        let stripped = t.lines().find(|l| l.starts_with("Exec=")).unwrap().replace(" %U", "");
+        assert_eq!(stripped, "Exec=rbandroid launch org.fossify.gallery");
     }
 }

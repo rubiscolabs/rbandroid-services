@@ -135,6 +135,12 @@ pub fn package_state(ps: &PackageSetting, pkg: &ParsedPackage) -> PackageState {
         info.res = rbperm::ItemResources { label_res: p.label_res, icon: p.res.icon, logo: p.res.logo, banner: p.res.banner, description_res: p.res.description_res, ..Default::default() };
         st.declared_permissions.push(DeclaredPermission { info, is_tree: false });
     }
+    // Rubisco platform permissions the image's framework-res does not declare (docs/GOOGLE.md 3)
+    for (name, level) in crate::google::platform_permissions(&ps.name) {
+        if !st.declared_permissions.iter().any(|d| d.info.name == name) {
+            st.declared_permissions.push(DeclaredPermission { info: rbperm::PermissionInfo::new(name, &ps.name, level), is_tree: false });
+        }
+    }
     for g in &pkg.permission_groups {
         st.permission_groups.push(rbperm::PermissionGroupInfo {
             name: g.name.clone(),
@@ -186,6 +192,7 @@ pub const KNOWN_ROLES: &[(KnownPackage, &str)] = &[
     (KnownPackage::Recents, "recents"),
     (KnownPackage::Configurator, "configurator"),
     (KnownPackage::Verifier, "verifier"),
+    (KnownPackage::Documenter, "documenter"),
 ];
 
 /// `KnownPackages.getKnownPackageNames(role)`: the package the role resolves to, only when it is installed and a system package
@@ -308,6 +315,12 @@ impl PermissionHost for PermGlue {
         });
         matches!(r, Ok(rbperm::appops::MODE_ALLOWED))
     }
+    /// `IPackageManager.getAppOpPermissionPackages`: the packages that request an app-op permission. Settings' "Install unknown apps" page
+    /// (`InstallUnknownAppsListModel.isChangeable`) enables an app's switch while its op is still the default only if the app is in this
+    /// list for `android.permission.REQUEST_INSTALL_PACKAGES`: an empty answer left the switch greyed out for every app until the op was set by hand.
+    fn app_op_permission_packages(&self, permission: &str, _user_id: i32) -> Vec<String> {
+        self.perm.read_rbperm(|rb| rb.perms.get_app_op_permission_packages(permission))
+    }
     fn check_permission(&self, permission: &str, package: &str, user_id: i32) -> i32 {
         if self.perm.read_rbperm(|rb| rb.perms.check_permission(package, permission, user_id)) == 0 {
             PERMISSION_GRANTED
@@ -326,6 +339,18 @@ pub struct AmPerms {
 impl rbsvc_am::PermissionQuery for AmPerms {
     fn check_permission(&self, permission: &str, _pid: i32, uid: i32) -> bool {
         self.glue.check_uid(uid, permission)
+    }
+    fn start_shell_delegate(&self, delegator: i32, delegate: i32, permissions: &[String]) {
+        rbperm::manager::shell_delegate::start(delegator, delegate, permissions);
+    }
+    fn instrumentation_started(&self, app_uid: i32, source_uid: i32) {
+        rbperm::manager::shell_delegate::instrumentation_start(app_uid, source_uid);
+    }
+    fn instrumentation_finished(&self, app_uid: i32) {
+        rbperm::manager::shell_delegate::instrumentation_stop(app_uid);
+    }
+    fn stop_shell_delegate(&self, delegator: i32) {
+        rbperm::manager::shell_delegate::stop(delegator);
     }
     fn package_has_permission(&self, permission: &str, package: &str, user: i32) -> bool {
         self.glue.check_permission(permission, package, user) == PERMISSION_GRANTED
@@ -419,6 +444,11 @@ impl rbsvc_task::PermissionChecker for PermGlue {
     fn check_permission(&self, permission: &str, _pid: i32, uid: i32) -> bool {
         // the real policy except START_ANY_ACTIVITY, which only root/system hold implicitly
         self.check_uid(uid, permission)
+    }
+    fn check_pip_app_op(&self, uid: i32, package: &str) -> bool {
+        // `checkOpNoThrow(OP_PICTURE_IN_PICTURE, uid, package) == MODE_ALLOWED` (the op's default mode is allowed)
+        let r = self.perm.read_rbperm(|rb| rb.appops.check_operation(&rb.perms, rbperm::host::Caller::system(std::process::id() as i32), rbtask::OP_PICTURE_IN_PICTURE, uid, Some(package), None, false));
+        !matches!(r, Ok(m) if m != rbperm::appops::MODE_ALLOWED)
     }
 }
 

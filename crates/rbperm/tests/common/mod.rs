@@ -172,6 +172,10 @@ pub fn platform_declarations() -> Vec<PermissionInfo> {
             PROTECTION_SIGNATURE | PROTECTION_FLAG_COMPANION,
         ),
         permission(
+            "android.permission.MANAGE_DOCUMENTS",
+            PROTECTION_SIGNATURE | PROTECTION_FLAG_ROLE,
+        ),
+        permission(
             "android.permission.DEV_PERM",
             PROTECTION_SIGNATURE | PROTECTION_FLAG_DEVELOPMENT,
         ),

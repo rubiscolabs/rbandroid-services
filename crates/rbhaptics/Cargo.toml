@@ -1,0 +1,16 @@
+[package]
+name = "rbhaptics"
+description = "Android vibrator service core (VibrationEffect plans, usage/settings policy, a player) over Linux haptic devices (evdev force feedback, feedbackd, the shell, fake)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc.workspace = true
+rbshell = { path = "../rbshell", optional = true }
+
+[features]
+default = ["dbus"]
+# feedbackd (org.sigxcpu.Feedback) and the shell (com.rubisco.Shell.Haptics) over the session bus, with rbshell's hand-written D-Bus client
+dbus = ["dep:rbshell"]

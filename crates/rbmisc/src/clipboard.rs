@@ -314,6 +314,11 @@ impl ClipboardCore {
     }
 
     /// `clearPrimaryClip`
+    /// The id of the user's current primary clip (the adapter's key for the real `ClipData`), no permission check: for the system's own bookkeeping.
+    pub fn primary_clip_id(&mut self, user_id: i32) -> Option<u64> {
+        self.clipboard(if user_id < 0 { 0 } else { user_id }).primary_clip.as_ref().map(|c| c.id)
+    }
+
     pub fn clear_primary_clip(&mut self, h: &dyn ClipboardHost, c: Caller, now: Ms, calling_package: &str, user_id: i32, device_id: i32) -> JResult<()> {
         let iuser = self.intending_user(h, c, user_id)?;
         let iuid = uh::get_uid(iuser, uh::get_app_id(c.uid));

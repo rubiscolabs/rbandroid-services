@@ -132,6 +132,8 @@ pub struct ActivityOptions {
     pub avoid_move_to_front: bool,
     pub freeze_recent_tasks_reordering: bool,
     pub disallow_enter_picture_in_picture_while_launching: bool,
+    /// `makeLaunchIntoPip(params)`: `KEY_LAUNCH_INTO_PIP_PARAMS` decoded (the entry also stays in `extra`, lossless).
+    pub launch_into_pip_params: Option<crate::taskinfo::PictureInPictureParams>,
     pub apply_activity_flags_for_bubbles: bool,
     pub apply_multiple_task_flag_for_shortcut: bool,
     pub apply_no_user_action_flag_for_shortcut: bool,
@@ -193,6 +195,7 @@ impl Default for ActivityOptions {
             avoid_move_to_front: false,
             freeze_recent_tasks_reordering: false,
             disallow_enter_picture_in_picture_while_launching: false,
+            launch_into_pip_params: None,
             apply_activity_flags_for_bubbles: false,
             apply_multiple_task_flag_for_shortcut: false,
             apply_no_user_action_flag_for_shortcut: false,
@@ -280,6 +283,7 @@ impl ActivityOptions {
         o.task_overlay_can_resume = b.get_bool(key::TASK_OVERLAY_CAN_RESUME);
         o.avoid_move_to_front = b.get_bool(key::AVOID_MOVE_TO_FRONT);
         o.freeze_recent_tasks_reordering = b.get_bool(key::FREEZE_RECENT_TASKS_REORDERING);
+        o.launch_into_pip_params = b.get_parcelable_as::<crate::taskinfo::PictureInPictureParams>(key::LAUNCH_INTO_PIP_PARAMS);
         o.disallow_enter_picture_in_picture_while_launching =
             b.get_bool(key::DISALLOW_ENTER_PICTURE_IN_PICTURE_WHILE_LAUNCHING);
         o.apply_activity_flags_for_bubbles = b.get_bool(key::APPLY_ACTIVITY_FLAGS_FOR_BUBBLES);

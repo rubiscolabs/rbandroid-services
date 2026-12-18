@@ -20,7 +20,8 @@ WP = "/usr/share/wayland-protocols"
 WANTED = [
     ("/usr/share/wayland/wayland.xml", ["wl_display", "wl_registry", "wl_callback", "wl_compositor", "wl_shm_pool", "wl_shm",
         "wl_buffer", "wl_surface", "wl_region", "wl_subcompositor", "wl_subsurface", "wl_output",
-        "wl_seat", "wl_pointer", "wl_keyboard", "wl_touch"]),
+        "wl_seat", "wl_pointer", "wl_keyboard", "wl_touch",
+        "wl_data_offer", "wl_data_source", "wl_data_device", "wl_data_device_manager"]),
     (WP + "/stable/xdg-shell/xdg-shell.xml", ["xdg_wm_base", "xdg_surface", "xdg_toplevel"]),
     (WP + "/stable/viewporter/viewporter.xml", ["wp_viewporter", "wp_viewport"]),
     (WP + "/stable/presentation-time/presentation-time.xml", ["wp_presentation", "wp_presentation_feedback"]),
@@ -32,6 +33,17 @@ WANTED = [
     (os.path.join(HERE, "extra", "wlr-virtual-pointer-unstable-v1.xml"), ["zwlr_virtual_pointer_manager_v1", "zwlr_virtual_pointer_v1"]),
     (os.path.join(HERE, "extra", "virtual-keyboard-unstable-v1.xml"), ["zwp_virtual_keyboard_manager_v1", "zwp_virtual_keyboard_v1"]),
     (WP + "/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml", ["zxdg_decoration_manager_v1", "zxdg_toplevel_decoration_v1"]),
+    (WP + "/staging/cursor-shape/cursor-shape-v1.xml", ["wp_cursor_shape_manager_v1", "wp_cursor_shape_device_v1"]),
+    (WP + "/staging/xdg-toplevel-icon/xdg-toplevel-icon-v1.xml", ["xdg_toplevel_icon_manager_v1", "xdg_toplevel_icon_v1"]),
+    # clipboard and drag and drop (docs/core/desktop-bridges.md): the data-control protocols need no keyboard focus
+    (WP + "/staging/ext-data-control/ext-data-control-v1.xml", ["ext_data_control_manager_v1", "ext_data_control_device_v1", "ext_data_control_source_v1", "ext_data_control_offer_v1"]),
+    (os.path.join(HERE, "extra", "wlr-data-control-unstable-v1.xml"), ["zwlr_data_control_manager_v1", "zwlr_data_control_device_v1", "zwlr_data_control_source_v1", "zwlr_data_control_offer_v1"]),
+    (WP + "/unstable/primary-selection/primary-selection-unstable-v1.xml", ["zwp_primary_selection_device_manager_v1", "zwp_primary_selection_device_v1", "zwp_primary_selection_source_v1", "zwp_primary_selection_offer_v1"]),
+    # picture-in-picture on wlroots compositors (sway, Hyprland, river...) and KWin: an overlay layer surface in a corner (docs/core/rbshell.md "Picture-in-picture")
+    (os.path.join(HERE, "extra", "wlr-layer-shell-unstable-v1.xml"), ["zwlr_layer_shell_v1", "zwlr_layer_surface_v1"]),
+    # pointer capture (docs/core/rbwayland.md "Pointer capture"): lock the pointer to a window, raw relative motion
+    (WP + "/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml", ["zwp_pointer_constraints_v1", "zwp_locked_pointer_v1", "zwp_confined_pointer_v1"]),
+    (WP + "/unstable/relative-pointer/relative-pointer-unstable-v1.xml", ["zwp_relative_pointer_manager_v1", "zwp_relative_pointer_v1"]),
 ]
 
 

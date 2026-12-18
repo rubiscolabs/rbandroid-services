@@ -17,9 +17,14 @@ const SHELL_UID: u32 = 2000;
 
 /// Run a client binary of ours as the shell uid inside the Android root.
 pub(crate) fn as_shell(env: &AndroidEnv, argv: &[&str]) -> (i32, String) {
+    as_shell_for(env, argv, svc::RUN_TIMEOUT_S)
+}
+
+/// [`as_shell`] with a watchdog of `secs` seconds for the whole process group (long commands: CTS instrumentation).
+pub(crate) fn as_shell_for(env: &AndroidEnv, argv: &[&str], secs: u32) -> (i32, String) {
     let mut e = env.env.clone();
     e.insert("RUST_BACKTRACE".into(), "1".into());
-    match svc::run_in_root(&env.cfg.root, argv, &e, SHELL_UID, SHELL_UID, &[SHELL_UID, 3003]) {
+    match svc::run_in_root_for(&env.cfg.root, argv, &e, SHELL_UID, SHELL_UID, &[SHELL_UID, 3003], secs) {
         Ok((st, out)) => {
             eprintln!("--- shell$ {}: {}\n{}", argv[1..].join(" "), svc::describe_status(st), out.trim_end());
             (if libc::WIFEXITED(st) { libc::WEXITSTATUS(st) } else { 128 }, out)
@@ -151,6 +156,24 @@ pub fn stage5(o: &Opts, env: &AndroidEnv, _reaper: &Reaper) -> i32 {
     let (rc, _) = as_shell(env, &[test, "--device", "/dev/binder", "am", "provider", "com.rubisco.test.hello.provider"]);
     c.check(rc == 0, "getContentProviderExternal answered with a holder");
     c.check(wait_log(env, "HelloProvider.onCreate", 10).is_some(), "HelloProvider.onCreate (scheduleInstallProvider / publishContentProviders)");
+
+    // 5. Android Keystore: keystore2 on the software KeyMint of the image (`boot.rs`): the platform's own client creates keys through
+    // `android.system.keystore2.IKeystoreService/default` (what an app's AndroidKeyStore does). RB_NO_KEYSTORE=1 skips it.
+    if env.cfg.root.join("system/bin/keystore_cli_v2").exists() && std::env::var("RB_NO_KEYSTORE").is_err() {
+        std::thread::sleep(Duration::from_secs(3));
+        let (rc, out) = as_shell_for(env, &["/system/bin/keystore_cli_v2", "generate", "--name=rbtest_key"], 60);
+        c.check(rc == 0 && !out.contains("Unable to connect") && !out.contains("Failed"), &format!("keystore_cli_v2 generate (keystore2 + software KeyMint): rc {rc}: {}", out.lines().last().unwrap_or("")));
+        // (brillo-platform-test aborts on its Keymaster-era HMAC-SHA*-16/32 cases, which KeyMint refuses by design: it is the AES / HMAC-64 keys that count)
+        let (_, out) = as_shell_for(env, &["/system/bin/keystore_cli_v2", "brillo-platform-test"], 120);
+        c.check(out.contains("AES-256-GCM Key Characteristics") && out.contains("HMAC-SHA256-64 Key Characteristics"), "keystore_cli_v2 brillo-platform-test: AES-256-GCM and HMAC-SHA256-64 keys created by keystore2");
+        // an app's AndroidKeyStore: an EC key, then one with an attestation challenge, each signs and verifies
+        let (rc, _) = as_shell(env, &[test, "--device", "/dev/binder", "am", "broadcast", &format!("{PKG}/.HelloReceiver"), "com.rubisco.test.hello.KEYSTORE", "x"]);
+        c.check(rc == 0, "broadcastIntent (KEYSTORE) accepted");
+        let k0 = wait_log(env, "HelloReceiver: keystore ec attest=0", 30);
+        c.check(k0.as_deref().is_some_and(|l| l.contains("sigVerified=true")), &format!("AndroidKeyStore EC key: generate, sign, verify through keystore2: {k0:?}"));
+        let k1 = wait_log(env, "HelloReceiver: keystore ec attest=1", 30);
+        c.limit(k1.as_deref().is_some_and(|l| l.contains("sigVerified=true") && !l.contains("chain=0")), "AndroidKeyStore EC key with an attestation challenge", &format!("{k1:?}"));
+    }
 
     banner_evidence(env, mark);
     if c.bad == 0 {

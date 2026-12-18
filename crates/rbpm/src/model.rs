@@ -89,13 +89,15 @@ pub struct Component {
     pub logo: i32,
     pub banner: i32,
     pub description_res: i32,
+    /// `android:attributionTags` (`ParsedMainComponentUtils`: the string split on `|`), kept joined.
+    pub attribution_tags: Option<String>,
     pub intent_filters: Vec<IntentFilter>,
     pub meta_data: Vec<MetaData>,
 }
 
 impl Component {
     pub fn new(name: &str) -> Component {
-        Component { name: name.to_string(), enabled: true, exported: false, process_name: None, permission: None, direct_boot_aware: false, split_name: None, flags: 0, label_res: 0, non_localized_label: None, icon: 0, logo: 0, banner: 0, description_res: 0, intent_filters: vec![], meta_data: vec![] }
+        Component { name: name.to_string(), enabled: true, exported: false, process_name: None, permission: None, direct_boot_aware: false, split_name: None, flags: 0, label_res: 0, non_localized_label: None, icon: 0, logo: 0, banner: 0, description_res: 0, attribution_tags: None, intent_filters: vec![], meta_data: vec![] }
     }
     fn to_json(&self) -> Json {
         Json::obj()
@@ -113,6 +115,7 @@ impl Component {
             .with("logo", self.logo)
             .with("banner", self.banner)
             .with("desc", self.description_res)
+            .with("atags", self.attribution_tags.clone())
             .with("filters", self.intent_filters.iter().map(|f| f.to_json()).collect::<Vec<_>>())
             .with("meta", meta_to_json(&self.meta_data))
     }
@@ -132,6 +135,7 @@ impl Component {
             logo: j.i("logo", 0) as i32,
             banner: j.i("banner", 0) as i32,
             description_res: j.i("desc", 0) as i32,
+            attribution_tags: j.s("atags"),
             intent_filters: j.arr("filters").iter().map(IntentFilter::from_json).collect(),
             meta_data: meta_from_json(j, "meta"),
         }
@@ -549,6 +553,12 @@ pub struct ApkLite {
     pub size: u64,
     /// `<application android:classLoader>` of this APK (`splitClassLoaderNames`).
     pub class_loader_name: Option<String>,
+    /// `android:splitTypes` / `android:requiredSplitTypes` (comma separated in the manifest): what this APK provides / needs from other splits
+    /// (`base__abi`: the ABI config split of an app bundle).
+    pub split_types: Vec<String>,
+    pub required_split_types: Vec<String>,
+    /// `<application android:hasCode>` of this APK (a split without code is not dexopted and not on the class path).
+    pub has_code: bool,
 }
 
 /// `<uses-configuration>` (`ConfigurationInfo`, GL ES version aside).
@@ -779,6 +789,9 @@ fn apk_to_json(a: &ApkLite) -> Json {
         .with("dbg", a.debuggable)
         .with("size", a.size)
         .with("cl", a.class_loader_name.clone())
+        .with("stypes", &a.split_types)
+        .with("rtypes", &a.required_split_types)
+        .with("code", a.has_code)
 }
 fn apk_from_json(j: &Json) -> ApkLite {
     ApkLite {
@@ -798,6 +811,9 @@ fn apk_from_json(j: &Json) -> ApkLite {
         debuggable: j.b("dbg", false),
         size: j.i("size", 0) as u64,
         class_loader_name: j.s("cl"),
+        split_types: j.strs("stypes"),
+        required_split_types: j.strs("rtypes"),
+        has_code: j.b("code", true),
     }
 }
 

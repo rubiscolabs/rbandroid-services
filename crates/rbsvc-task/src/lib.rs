@@ -24,6 +24,7 @@ pub mod directory;
 pub mod fakes;
 pub mod hosts;
 mod ops;
+mod pip;
 pub mod service;
 pub mod wire;
 
@@ -31,7 +32,7 @@ pub use acc::AccBinder;
 pub use atm::{AtmBinder, IntentSenderResolver};
 pub use directory::{ProcessDirectory, ProcessRecord};
 pub use hosts::*;
-pub use service::{StartArgs, TaskService, TaskServiceConfig};
+pub use service::{ActivityResult, StartArgs, TaskService, TaskServiceConfig};
 
 use rbbinder::{Parcel, SpIBinder, Status};
 

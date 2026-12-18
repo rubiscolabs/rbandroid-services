@@ -111,5 +111,7 @@ pub fn default_config(data_root: &str) -> Config {
     c.well_known_packages.insert("package_installer".into(), "rubisco.shell".into());
     // `PackageManager.getPermissionControllerPackageName()`: the APEX app scanned by `partitions_under`
     c.well_known_packages.insert("permission_controller".into(), "com.google.android.permissioncontroller".into());
+    // the file picker of this image (DocumentsUIGoogle, signed with Google's own key): it holds MANAGE_DOCUMENTS (rbperm KnownPackage::Documenter)
+    c.well_known_packages.insert("documenter".into(), "com.google.android.documentsui".into());
     c
 }

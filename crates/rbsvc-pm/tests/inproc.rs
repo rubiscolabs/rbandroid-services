@@ -369,3 +369,91 @@ fn install_source_and_status_helpers_agree_with_the_core() {
     assert_eq!(s.installing_package_name.as_deref(), Some(IME_PKG));
     assert_eq!(s.initiating_package_name.as_deref(), Some(IME_PKG));
 }
+
+/// Play services' persistent process died of `UnsupportedOperationException: IPackageManager.requestPackageChecksums` (stage-8 logs, 12 times in
+/// one run), which in turn killed every app that held a provider of it. The real transaction, answered on the listener from a worker thread.
+#[test]
+fn request_package_checksums_answers_the_listener_with_the_digests_of_the_apk() {
+    use rbbinder::{Parcel, Remotable, SpIBinder};
+    use std::sync::mpsc;
+    let rig = Rig::new();
+    let uid = rig.install(NOTIFYTEST_PKG, NOTIFYTEST);
+    let apk = rig.svc.with_pm(|pm| pm.get_application_info(rbpm::Caller::system(), NOTIFYTEST_PKG, 0, 0)).unwrap().source_dir;
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    struct Listener(std::sync::Mutex<mpsc::Sender<Vec<u8>>>);
+    impl Remotable for Listener {
+        fn descriptor(&self) -> String {
+            "android.content.pm.IOnChecksumsReadyListener".into()
+        }
+        fn on_transact(&self, code: u32, data: &mut Parcel, _r: &mut Parcel, _f: u32) -> i32 {
+            assert_eq!(code, 1);
+            assert!(data.enforce_interface("android.content.pm.IOnChecksumsReadyListener"));
+            let _ = self.0.lock().unwrap().send(data.data()[data.data_position()..].to_vec());
+            OK
+        }
+    }
+    let listener = SpIBinder::new_local(Listener(std::sync::Mutex::new(tx)));
+    let mut d = Parcel::new();
+    d.write_interface_token("android.content.pm.IPackageManager");
+    d.write_string16(Some(NOTIFYTEST_PKG));
+    d.write_bool(false);
+    d.write_i32(0); // optional
+    d.write_i32(2 | 8 | 1); // required: MD5, SHA256, the fs-verity root
+    d.write_i32(-1); // trustedInstallers: null
+    d.write_strong_binder(Some(&listener));
+    d.write_i32(0);
+    d.set_data_position(0).unwrap();
+    let mut r = Parcel::new();
+    let code = rbifaces::r#gen::android::content::pm::i_package_manager::transactions::REQUEST_PACKAGE_CHECKSUMS;
+    let st = rbbinder::with_calling_identity(uid + 1, uid as u32, || rig.svc.package_binder().transact(code, &d, 0));
+    let _ = r;
+    assert!(st.is_ok(), "{st:?}");
+    let bytes = rx.recv_timeout(Duration::from_secs(20)).expect("the listener was called");
+    let mut p = Parcel::from_bytes(bytes);
+    assert_eq!(p.read_i32().unwrap(), 3); // three checksums
+    let mut seen = vec![];
+    for _ in 0..3 {
+        assert_eq!(p.read_i32().unwrap(), 1); // element marker
+        assert_eq!(p.read_i32().unwrap(), 0); // base APK: no split name
+        assert_eq!(p.read_i32().unwrap(), 1);
+        let ty = p.read_i32().unwrap();
+        seen.push((ty, p.read_byte_array().unwrap().unwrap()));
+    }
+    assert_eq!(seen.iter().map(|s| s.0).collect::<Vec<_>>(), vec![1, 2, 8]);
+    let file = std::fs::read(&apk).unwrap();
+    use sha2::Digest;
+    assert_eq!(seen[2].1, sha2::Sha256::digest(&file).to_vec());
+    assert_eq!(seen[1].1, md5::Md5::digest(&file).to_vec());
+    assert_eq!(seen[0].1.len(), 32);
+}
+
+/// The permission controller died of `UnsupportedOperationException: IPackageManager.getAppMetadataFd` 801 times in one desktop session: the
+/// call is permission gated and answers null for a package whose installer supplied no app metadata.
+#[test]
+fn get_app_metadata_fd_is_null_for_the_system_and_denied_to_apps() {
+    use rbbinder::Parcel;
+    let rig = Rig::new();
+    let uid = rig.install(NOTIFYTEST_PKG, NOTIFYTEST);
+    let code = rbifaces::r#gen::android::content::pm::i_package_manager::transactions::GET_APP_METADATA_FD;
+    // a plain app has no GET_APP_METADATA
+    let _ = uid;
+    let mut r = {
+        let mut d = Parcel::new();
+        d.write_interface_token("android.content.pm.IPackageManager");
+        d.write_string16(Some(NOTIFYTEST_PKG));
+        d.write_i32(0);
+        d.set_data_position(0).unwrap();
+        rbbinder::with_calling_identity(uid + 1, uid as u32, || rig.svc.package_binder().transact(code, &d, 0)).unwrap()
+    };
+    r.set_data_position(0).unwrap();
+    assert_eq!(r.read_i32().unwrap(), EX_SECURITY);
+    // the system: no exception, a null ParcelFileDescriptor
+    let mut d = Parcel::new();
+    d.write_interface_token("android.content.pm.IPackageManager");
+    d.write_string16(Some(NOTIFYTEST_PKG));
+    d.write_i32(0);
+    d.set_data_position(0).unwrap();
+    let mut r = rbbinder::with_calling_identity(1, 1000, || rig.svc.package_binder().transact(code, &d, 0)).unwrap();
+    r.set_data_position(0).unwrap();
+    assert_eq!((r.read_i32().unwrap(), r.read_i32().unwrap()), (0, 0));
+}

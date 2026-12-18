@@ -43,6 +43,9 @@ pub use crate::install::{install, install_with_process_state, Handles, SERVICE_D
 
 use crate::core::{lock, Core};
 
+/// Told when an app answers a `DragEvent.ACTION_DROP` (`IWindowSession.reportDropResult(window, consumed)`): the `IWindow` binder and the result.
+pub static DROP_RESULT_HOOK: std::sync::OnceLock<std::sync::Arc<dyn Fn(&SpIBinder, bool) + Send + Sync>> = std::sync::OnceLock::new();
+
 /// The running window services. Cheap to clone (a shared handle).
 #[derive(Clone)]
 pub struct WindowService {
@@ -93,6 +96,16 @@ impl WindowService {
     /// `H.WINDOW_HIDE_TIMEOUT` of a toast (when [`Deps::auto_toast_timeout`] is off).
     pub fn toast_timeout(&self, window: WindowId) {
         self.with_wm(|wm| wm.toast_timeout(window));
+    }
+
+    /// `APP_TRANSITION_TIMEOUT` of a replaced activity's windows (when [`Deps::auto_toast_timeout`] is off).
+    pub fn closing_timeout(&self, token: rbwm::TokenId) {
+        self.with_wm(|wm| wm.closing_timeout(token));
+    }
+
+    /// The safety timeout of a starting window (when [`Deps::auto_toast_timeout`] is off).
+    pub fn starting_window_timeout(&self, token: rbwm::TokenId) {
+        self.with_wm(|wm| wm.starting_window_timeout(token));
     }
 
     /// The predictive-back callback a window registered (`setOnBackInvokedCallbackInfo`).

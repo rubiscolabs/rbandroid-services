@@ -81,6 +81,27 @@ impl rbsvc_task::WmHooks for WmGlue {
         self.say(format!("add_app_token {component:?} task={} token={:#x} -> {r:?}", task, t.0));
     }
 
+    /// `ActivityRecord.showStartingWindow`: a splash screen until the activity's first window has drawn. Its look comes from the activity's theme
+    /// (slow: it opens the APK), so a worker does it; rbwm then announces it (`StartingWindowAdded`) and the compositor window is created
+    /// with it as its first picture. An activity that drew before the worker was done (a warm start) needs none (`add_starting_window` says so).
+    fn starting_window(&self, token: &SpIBinder, _id: ActivityToken, task: TaskId, component: &ComponentName, new_task: bool, process_running: bool) {
+        let (Some(wm), Some(wl)) = (self.window.get().cloned(), self.wayland.get().cloned()) else { return };
+        let t = tid(token);
+        let (pkg, class) = (component.package_name().to_string(), component.class_name().to_string());
+        self.say(format!("starting window wanted: {component:?} task={task} new_task={new_task} process_running={process_running}"));
+        std::thread::spawn(move || {
+            if !wl.starting_wanted(task, &pkg, &class) {
+                return;
+            }
+            let t0 = std::time::Instant::now();
+            let added = wm.with_wm(|wm| wm.add_starting_window(t));
+            wl.say(format!("task {task}: add_starting_window -> {added:?} in {} ms (the window manager's lock and effect queue included)", t0.elapsed().as_millis()));
+            if !matches!(added, Ok(true)) {
+                wl.starting_removed(task, false);
+            }
+        });
+    }
+
     fn activity_removed(&self, token: &SpIBinder, _id: ActivityToken, task: TaskId) {
         let Some(wm) = self.wm() else { return };
         let t = tid(token);
@@ -89,18 +110,26 @@ impl rbsvc_task::WmHooks for WmGlue {
         self.say(format!("remove_app_token task={}", task));
     }
 
-    fn activity_moved(&self, _token: &SpIBinder, _id: ActivityToken, from: TaskId, to: TaskId) {
-        // rbwm has no reparenting call (UNVERIFIED: tasks never merge in the one-window-per-task model of this bring-up)
-        self.say(format!("activity_moved {from} -> {to} ignored"));
+    fn activity_moved(&self, token: &SpIBinder, _id: ActivityToken, from: TaskId, to: TaskId) {
+        // the activity that enters picture-in-picture leaves its task for the pinned one (`ActivityRecord.reparent`)
+        let Some(wm) = self.wm() else { return };
+        let t = tid(token);
+        let r = wm.with_wm(|wm| wm.reparent_app_token(t, rbwm::TaskId(to)));
+        for e in self.tokens.lock().unwrap().iter_mut().filter(|(x, _, _)| *x == t) {
+            e.2 = to;
+        }
+        self.say(format!("activity_moved {from} -> {to}: reparent_app_token -> {r:?}"));
     }
 
     fn window_visibility(&self, token: &SpIBinder, id: ActivityToken, visible: bool) {
         let Some(wm) = self.wm() else { return };
         let t = tid(token);
         let task = self.tokens.lock().unwrap().iter().find(|(x, _, _)| *x == t).map(|(_, _, task)| *task);
+        // the picture-in-picture activity is visible but never the focused app (it is not focusable)
+        let pinned = self.task.get().is_some_and(|ts| ts.with_core(|c| c.activity_in_pip(id)));
         wm.with_wm(|wm| {
             wm.set_app_visibility(t, visible);
-            if visible {
+            if visible && !pinned {
                 wm.set_focused_app(DEFAULT_DISPLAY, Some(t));
             }
         });
@@ -113,8 +142,18 @@ impl rbsvc_task::ShellTasks for WmGlue {
     fn task_created(&self, task: TaskId, real_activity: Option<&ComponentName>, _affinity: Option<&str>, _resizeable: bool, _user: i32) {
         let Some(wm) = self.wm() else { return };
         let (w, h) = self.display;
+        // held sideways (a phone): the task starts with the turned display, not the panel's natural size
+        let (w, h) = wm.with_wm(|wm| wm.display_info(0)).filter(|i| i.rotation % 2 == 1).map(|i| (i.logical_width, i.logical_height)).unwrap_or((w, h));
         let r = wm.with_wm(|wm| wm.set_task(TaskInfo::fullscreen(task, DEFAULT_DISPLAY, Rect { left: 0, top: 0, right: w, bottom: h })));
         self.say(format!("set_task {} {:?} -> {r:?}", task, real_activity));
+        if let (Some(wl), Some(c)) = (self.wayland.get(), real_activity) {
+            wl.task_created(task, c.package_name());
+        }
+    }
+    fn task_label_changed(&self, task: TaskId, _label: Option<&str>) {
+        if let Some(wl) = self.wayland.get() {
+            wl.task_label_changed(task);
+        }
     }
     fn task_removed(&self, task: TaskId) {
         if let Some(wm) = self.wm() {
@@ -136,6 +175,29 @@ impl rbsvc_task::ShellTasks for WmGlue {
     }
     fn task_changed(&self, _task: TaskId) {}
     fn recents_changed(&self) {}
+    fn pip_changed(&self, task: TaskId, pip: Option<&rbsvc_task::PipWindow>) {
+        use rbwm::consts::wmode;
+        if let Some(wm) = self.wm() {
+            // leaving PiP a desktop task goes back to ITS window's size, not to the display's
+            let (dw, dh) = self.wayland.get().and_then(|wl| wl.task_bounds(task)).unwrap_or(self.display);
+            let info = match pip {
+                // the pinned task: a floating, always-on-top window at the bounds the PiP policy chose (the real screen on the phone,
+                // a parked rectangle for a desktop window), never focused
+                Some(p) => {
+                    let mut t = TaskInfo::freeform(task, DEFAULT_DISPLAY, Rect { left: p.bounds[0], top: p.bounds[1], right: p.bounds[2], bottom: p.bounds[3] });
+                    t.windowing_mode = wmode::WINDOWING_MODE_PINNED;
+                    t.always_on_top = true;
+                    t
+                }
+                None => TaskInfo::fullscreen(task, DEFAULT_DISPLAY, Rect { left: 0, top: 0, right: dw, bottom: dh }),
+            };
+            let r = wm.with_wm(|wm| wm.set_task(info));
+            self.say(format!("pip_changed {task} {} -> {r:?}", pip.is_some()));
+        }
+        if let Some(wl) = self.wayland.get() {
+            wl.pip_changed(task, pip);
+        }
+    }
 }
 
 /// `ShellHost`: logs what the window manager tells the shell; the system-bar and rotation requests are answered with the
@@ -166,6 +228,8 @@ impl ShellHost for AutoShell {
             match effect {
                 Effect::WindowAdded { task: Some(t), title, package, .. } => wl.window_added(t.0, package, title),
                 Effect::WindowTitled { task: Some(t), title, .. } => wl.window_titled(t.0, title),
+                Effect::StartingWindowAdded { task, .. } => wl.starting_added(task.0),
+                Effect::StartingWindowRemoved { task, reason, .. } => wl.starting_removed(task.0, *reason == rbwm::StartingRemoval::Drawn),
                 _ => {}
             }
         }
@@ -207,7 +271,9 @@ impl CallerInfoSource for Callers {
     }
 
     fn has_permission(&self, permission: &str, uid: u32, _pid: i32) -> bool {
-        uid == 0 || uid == 1000 || self.perms.perm.read_rbperm(|rb| rb.perms.check_uid_permission(uid as i32, permission)) == 0
+        let held = |u: i32| self.perms.perm.read_rbperm(|rb| rb.perms.check_uid_permission(u, permission)) == 0;
+        // an instrumented process also has what the instrumentation's source (the shell) has (WindowManagerService.hasTouchModePermission)
+        uid == 0 || uid == 1000 || held(uid as i32) || rbperm::manager::shell_delegate::instrumentation_source(uid as i32).is_some_and(held)
     }
 }
 
