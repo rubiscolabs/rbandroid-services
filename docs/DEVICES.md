@@ -52,7 +52,7 @@ the device backends are small.
 | Haptics | `rbhaptics` plays vibration effects on the phone's motor through evdev force feedback, the shell, or `feedbackd`. |
 | Fingerprint | `rbbio-bridge` implements the client side of Android's fingerprint HAL interface so the Rubisco shell can offer biometric prompts to apps. |
 | Location | A location manager fed by the host's location service (GeoClue). |
-| Camera | Under active development. Without a camera backend, apps see a device with no camera, which well-behaved apps handle. The design shares the sensors with the Rubisco camera app instead of competing for them. |
+| Camera | Works for in-app cameras: Android's real `cameraserver` and the image's emulator camera HAL, fed from the host's libcamera by `rbandroid-camerad` (the camera is opened only while an app has it open, so the Rubisco camera app and Android apps take turns). JPEG stills and 30 fps preview verified; video, torch and autofocus are not. See `tools/android/camera-shim/README.md`. |
 | Keystore | The image's software KeyMint and `keystore2` run, so `AndroidKeyStore` works. There is no hardware-backed attestation. |
 | Network and VPN | The sandbox gets networking through `pasta`. `rbvpn` can route the rest of Rubisco OS through an Android VPN app. |
 | Desktop integration | `rbdesk` and `rbfiles`: clipboard sync, "open with" and share to Linux apps, a document picker onto the home directory, media sessions as MPRIS players, drag and drop. |

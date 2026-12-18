@@ -39,7 +39,7 @@ These numbers are a snapshot. `tools/oracle/run-all.sh` regenerates them.
 
 - **Google sign-in**: Google's real Play services are the chosen approach and run in development, but apps that require a certified device or a
   strong Play Integrity verdict will refuse it (no hardware-backed attestation). See [docs/GOOGLE.md](docs/GOOGLE.md).
-- **Camera**: in progress; apps see no camera until the backend lands.
+- **Camera**: works for in-app cameras (camera2 / CameraX): JPEG stills and 30 fps preview from the host's libcamera, through the image's `cameraserver` and emulator HAL (`tools/android/camera-shim`, rubisco-os `rbandroid-ng/camera/README.md`). Open: a camera app for `ACTION_IMAGE_CAPTURE`, video, torch, autofocus.
 - **32-bit apps**: the Android 16 image is 64-bit only.
 - **AV1 hardware decode**: not available; AV1 uses software decoding.
 - **Not implemented**: geofences and geocoding, Google Pay, in-app billing and Cast.
